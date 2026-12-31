@@ -392,7 +392,7 @@ impl AgentHub {
                     let opts = parse_config_options(update.get("configOptions"));
                     if !opts.is_empty() {
                         s.config_options = opts.clone();
-                        self.save_cached_config_options(&opts);
+                        self.save_cached_config_options(s.active_account.as_ref(), &opts);
                     }
                 }
                 "available_commands_update" => {

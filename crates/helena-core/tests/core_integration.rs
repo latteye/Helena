@@ -87,6 +87,7 @@ fn store_resolves_three_layer_instructions_and_rejects_traversal() {
             instructions_only: false,
         }],
         sync_mode: None,
+        copilot_account: None,
     };
     store.save_project(project.clone()).unwrap();
     store
@@ -242,6 +243,7 @@ fn sync_copy_and_symlink_modes_protect_unmanaged_files_and_remove_cleanly() {
                 instructions_only: true,
             }],
             sync_mode: Some(mode),
+            copilot_account: None,
         };
         store.save_project(project.clone()).unwrap();
         store
@@ -354,6 +356,7 @@ fn git_worktrees_create_preserve_and_detect_conflicts() {
             instructions_only: false,
         }],
         sync_mode: Some(SyncMode::Copy),
+        copilot_account: None,
     };
     store.save_project(project.clone()).unwrap();
 
@@ -708,6 +711,7 @@ fn preview_effective_instructions_merges_three_layers_in_exact_order() {
             instructions_only: true,
         }],
         sync_mode: None,
+        copilot_account: None,
     };
     store.save_project(project).unwrap();
     store
@@ -1026,6 +1030,7 @@ fn sync_rejects_path_traversal_in_manifest() {
         global_instructions: vec![],
         repos: vec![],
         sync_mode: Some(SyncMode::Copy),
+        copilot_account: None,
     };
     store.save_project(project).unwrap();
 
@@ -1170,6 +1175,7 @@ fn project_instructions_import_matches_workspace_last_folder_and_skips_unmatched
             global_instructions: vec![],
             repos: vec![],
             sync_mode: None,
+            copilot_account: None,
         })
         .unwrap();
 
@@ -1190,6 +1196,7 @@ fn project_instructions_import_matches_workspace_last_folder_and_skips_unmatched
             global_instructions: vec![],
             repos: vec![],
             sync_mode: None,
+            copilot_account: None,
         })
         .unwrap();
 
@@ -1427,6 +1434,7 @@ fn mcp_packages_crud_import_and_safe_merge_sync() {
         global_instructions: vec![],
         repos: vec![],
         sync_mode: Some(SyncMode::Copy),
+        copilot_account: None,
     };
     store.save_project(project.clone()).unwrap();
 

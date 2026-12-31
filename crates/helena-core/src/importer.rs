@@ -1312,6 +1312,7 @@ fn parse_ai_config_project(id: &str, project_dir: &Path) -> Result<Option<Projec
             .collect(),
         repos,
         sync_mode: None,
+        copilot_account: None,
     }))
 }
 

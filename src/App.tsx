@@ -25,6 +25,7 @@ import {
   type CompletedTurnNotice,
 } from "./components/AttentionInbox";
 import { CommandPalette } from "./components/CommandPalette";
+import { CopilotAccountSwitcher } from "./components/CopilotAccountSwitcher";
 import { ImportView } from "./components/ImportView";
 import { InstructionsView } from "./components/InstructionsView";
 import { McpView } from "./components/McpView";
@@ -32,7 +33,17 @@ import { ProjectsView } from "./components/ProjectsView";
 import { ReposView } from "./components/ReposView";
 import { SettingsView } from "./components/SettingsView";
 import { SkillsView } from "./components/SkillsView";
-import { statusDotClass, WorkspaceView } from "./components/WorkspaceView";
+import {
+  statusDotClass,
+  WorkspaceView,
+  type WorkspaceShortcutRequest,
+} from "./components/WorkspaceView";
+import {
+  SESSION_TAB_SEPARATOR,
+  aggregateBadgesByProject,
+  baseProjectId,
+  parseSessionKey,
+} from "./utils/workspaceTabs";
 import { MESSAGES, resolveLocale } from "./i18n";
 import {
   applyThemeToDocument,
@@ -43,6 +54,9 @@ import {
 import type {
   AgentSessionSnapshot,
   AppSettings,
+  CopilotAccountRef,
+  CopilotAccountSwitchResult,
+  CopilotAccountsState,
   LibrarySnapshot,
   ProjectAgentStatusBadge,
 } from "./types";
@@ -216,6 +230,12 @@ export default function App() {
   // Cross-view navigation targets
   const [targetProjectId, setTargetProjectId] = useState<string | null>(null);
   const [workspaceProjectId, setWorkspaceProjectId] = useState<string | null>(null);
+  const [workspaceRequestedTabId, setWorkspaceRequestedTabId] = useState<
+    string | null
+  >(null);
+  const [workspaceShortcutRequest, setWorkspaceShortcutRequest] =
+    useState<WorkspaceShortcutRequest | null>(null);
+  const shortcutSeqRef = useRef(0);
   const [openAdoptTrigger, setOpenAdoptTrigger] = useState(0);
   const [targetSkillId, setTargetSkillId] = useState<string | null>(null);
   const [openSkillImportTrigger, setOpenSkillImportTrigger] = useState(0);
@@ -259,6 +279,10 @@ export default function App() {
 
   const [keepAwakeActive, setKeepAwakeActive] = useState(false);
   const [manualKeepAwake, setManualKeepAwake] = useState(false);
+  const [copilotAccounts, setCopilotAccounts] =
+    useState<CopilotAccountsState | null>(null);
+  const [copilotAccountSwitching, setCopilotAccountSwitching] = useState(false);
+  const [copilotAccountVersion, setCopilotAccountVersion] = useState(0);
   const prevSnapshotsRef = useRef<Record<string, AgentSessionSnapshot>>({});
   const settingsRef = useRef<AppSettings | null>(null);
   settingsRef.current = settings;
@@ -288,14 +312,15 @@ export default function App() {
         const desktopEnabled = curSettings?.desktop_notifications ?? true;
         const curLocale = resolveLocale(curSettings?.language ?? "auto");
         const dict = MESSAGES[curLocale];
+        const baseProjId = baseProjectId(snap.project_id);
         const projName =
-          snapshotRef.current?.projects.find((p) => p.id === snap.project_id)
-            ?.name ?? snap.project_id;
+          snapshotRef.current?.projects.find((p) => p.id === baseProjId)
+            ?.name ?? baseProjId;
         const isViewingHere =
           typeof document !== "undefined" &&
           document.hasFocus() &&
           navRef.current === "workspace" &&
-          workspaceProjectIdRef.current === snap.project_id;
+          workspaceProjectIdRef.current === baseProjId;
 
         if (soundEnabled) {
           playNotificationChime(
@@ -423,10 +448,49 @@ export default function App() {
     applyThemeToDocument(effectiveThemeId);
   }, [effectiveThemeId]);
 
+  const triggerWorkspaceShortcut = useCallback(
+    (action: "new-tab" | "close-tab") => {
+      if (action === "close-tab" && navRef.current !== "workspace") {
+        return;
+      }
+      if (action === "new-tab" && navRef.current !== "workspace") {
+        setNav("workspace");
+      }
+      shortcutSeqRef.current += 1;
+      setWorkspaceShortcutRequest({ action, seq: shortcutSeqRef.current });
+    },
+    [],
+  );
+
+  // Listen to native macOS menu shortcuts (Cmd+T -> new-tab, Cmd+W -> close-tab with confirmation)
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    let active = true;
+    api
+      .onWorkspaceShortcut((action) => {
+        if (!active) return;
+        triggerWorkspaceShortcut(action);
+      })
+      .then((fn) => {
+        if (active) {
+          unlisten = fn;
+        } else {
+          fn();
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      if (unlisten) unlisten();
+    };
+  }, [triggerWorkspaceShortcut]);
+
   useEffect(() => {
     const isMac = /Mac|iPhone|iPad|iPod/i.test(
       navigator.platform || navigator.userAgent,
     );
+    const isTauriRuntime =
+      typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
     function onKeyDown(e: KeyboardEvent) {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
@@ -442,6 +506,23 @@ export default function App() {
         e.preventDefault();
         setInboxOpen((v) => !v);
         return;
+      }
+      // On macOS Tauri, Cmd+T / Cmd+W are handled by the native menu (onWorkspaceShortcut) so AppKit
+      // never closes the window on Cmd+W. Handle them in JS on non-macOS or browser preview.
+      if (!(isMac && isTauriRuntime)) {
+        const tabMod = isMac
+          ? e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey
+          : e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey;
+        if (tabMod && e.key.toLowerCase() === "t") {
+          e.preventDefault();
+          triggerWorkspaceShortcut("new-tab");
+          return;
+        }
+        if (tabMod && e.key.toLowerCase() === "w") {
+          e.preventDefault();
+          triggerWorkspaceShortcut("close-tab");
+          return;
+        }
       }
       const zoomMod = isMac
         ? e.metaKey && !e.ctrlKey && !e.altKey
@@ -474,11 +555,108 @@ export default function App() {
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [applyUiZoom, toggleSidebar, uiZoom]);
+  }, [applyUiZoom, toggleSidebar, triggerWorkspaceShortcut, uiZoom]);
 
   const locale = resolveLocale(effectiveLanguage);
   const t = MESSAGES[locale];
   const activeTheme = getThemeById(effectiveThemeId);
+
+  const refreshCopilotAccounts = useCallback(async () => {
+    try {
+      const state = await api.getCopilotAccounts();
+      setCopilotAccounts(state);
+    } catch {
+      // Non-fatal: Copilot CLI may not be configured yet
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshCopilotAccounts();
+  }, [refreshCopilotAccounts]);
+
+  const formatAccountSwitchMessage = useCallback(
+    (baseMessage: string, result: CopilotAccountSwitchResult): string => {
+      const parts = [baseMessage];
+      if (result.restarted_projects.length > 0) {
+        parts.push(
+          t.copilotAccountRestartedSuffix.replace(
+            "{count}",
+            String(result.restarted_projects.length),
+          ),
+        );
+      }
+      if (result.skipped_busy_projects.length > 0) {
+        const names = result.skipped_busy_projects
+          .map(
+            (pid) =>
+              snapshotRef.current?.projects.find((p) => p.id === pid)?.name ||
+              pid,
+          )
+          .join(", ");
+        parts.push(
+          t.copilotAccountSkippedBusySuffix
+            .replace("{count}", String(result.skipped_busy_projects.length))
+            .replace("{projects}", names),
+        );
+      }
+      return parts.join(" · ");
+    },
+    [t],
+  );
+
+  const handleSwitchGlobalCopilotAccount = useCallback(
+    async (login: string, host: string) => {
+      setCopilotAccountSwitching(true);
+      try {
+        const result = await api.switchCopilotAccount(login, host);
+        setCopilotAccounts(result.state);
+        setCopilotAccountVersion((v) => v + 1);
+        const msg = formatAccountSwitchMessage(
+          t.copilotAccountSwitched.replace("{login}", login),
+          result,
+        );
+        notify(msg);
+      } catch (err) {
+        notify(String(err), true);
+      } finally {
+        setCopilotAccountSwitching(false);
+      }
+    },
+    [formatAccountSwitchMessage, notify, t],
+  );
+
+  const handleSetProjectCopilotAccount = useCallback(
+    async (projectId: string, account: CopilotAccountRef | null) => {
+      setCopilotAccountSwitching(true);
+      try {
+        const result = await api.setProjectCopilotAccount(projectId, account);
+        setCopilotAccounts(result.state);
+        setCopilotAccountVersion((v) => v + 1);
+        await refresh();
+        const base = account
+          ? t.copilotAccountProjectSwitched.replace("{login}", account.login)
+          : t.copilotAccountProjectFollowsGlobal.replace(
+              "{login}",
+              result.state.active?.login ?? "default",
+            );
+        notify(formatAccountSwitchMessage(base, result));
+      } catch (err) {
+        notify(String(err), true);
+      } finally {
+        setCopilotAccountSwitching(false);
+      }
+    },
+    [formatAccountSwitchMessage, notify, refresh, t],
+  );
+
+  const handleOpenCopilotLogin = useCallback(async () => {
+    try {
+      await api.openCopilotLoginTerminal();
+      notify(t.copilotAccountLoginOpened);
+    } catch (err) {
+      notify(String(err), true);
+    }
+  }, [notify, t]);
 
   async function handleSelectTheme(themeId: string) {
     if (!settings) return;
@@ -498,15 +676,45 @@ export default function App() {
     }
   }
 
-  function jumpToWorkspace(projectId: string) {
+  function jumpToWorkspace(projectOrSessionKey: string, focusTab = false) {
+    const parsed = parseSessionKey(projectOrSessionKey);
+    const hasExplicitTab = projectOrSessionKey.includes(SESSION_TAB_SEPARATOR);
     guardNavigation(() => {
-      setWorkspaceProjectId(projectId);
+      setWorkspaceProjectId(parsed.projectId);
+      if (hasExplicitTab || focusTab) {
+        setWorkspaceRequestedTabId(parsed.tabId);
+      }
       setNav("workspace");
       setCompletedNotices((prev) =>
-        prev.filter((item) => item.projectId !== projectId),
+        prev.filter(
+          (item) =>
+            item.projectId !== projectOrSessionKey &&
+            (hasExplicitTab || focusTab
+              ? true
+              : baseProjectId(item.projectId) !== parsed.projectId),
+        ),
       );
     });
   }
+
+  const handleWorkspaceTabClosed = useCallback((sessionKey: string) => {
+    delete prevSnapshotsRef.current[sessionKey];
+    setSessionsByProject((prev) => {
+      if (!(sessionKey in prev)) return prev;
+      const next = { ...prev };
+      delete next[sessionKey];
+      return next;
+    });
+    setBadgesByProject((prev) => {
+      if (!(sessionKey in prev)) return prev;
+      const next = { ...prev };
+      delete next[sessionKey];
+      return next;
+    });
+    setCompletedNotices((prev) =>
+      prev.filter((item) => item.projectId !== sessionKey),
+    );
+  }, []);
 
   function jumpToProject(projectId: string) {
     guardNavigation(() => {
@@ -537,6 +745,10 @@ export default function App() {
     });
   }
 
+  const aggregatedProjectBadges = useMemo(
+    () => aggregateBadgesByProject(badgesByProject),
+    [badgesByProject],
+  );
   const activeAgentBadges = useMemo(
     () =>
       Object.values(badgesByProject).filter((b) => b.status !== "stopped"),
@@ -845,20 +1057,21 @@ export default function App() {
               )}
               <div className="max-h-36 space-y-0.5 overflow-y-auto">
                 {activeAgentBadges.map((b) => {
+                  const parsed = parseSessionKey(b.project_id);
                   const proj = snapshot.projects.find(
-                    (p) => p.id === b.project_id,
+                    (p) => p.id === parsed.projectId,
                   );
-                  const displayName = proj?.name || b.project_id;
+                  const displayName = proj?.name || parsed.projectId;
                   const isActiveWorkspace =
                     nav === "workspace" &&
                     (workspaceProjectId ??
                       targetProjectId ??
-                      snapshot.projects[0]?.id) === b.project_id;
+                      snapshot.projects[0]?.id) === parsed.projectId;
                   return (
                     <button
                       key={b.project_id}
                       type="button"
-                      onClick={() => jumpToWorkspace(b.project_id)}
+                      onClick={() => jumpToWorkspace(b.project_id, true)}
                       title={displayName}
                       className={`relative flex w-full items-center rounded-md text-xs transition cursor-pointer ${
                         sidebarCollapsed
@@ -915,10 +1128,23 @@ export default function App() {
                   sessionsByProject={sessionsByProject}
                   badgesByProject={badgesByProject}
                   onSnapshotUpdate={handleAgentSnapshot}
+                  requestedTabId={workspaceRequestedTabId}
+                  onConsumedRequestedTab={() =>
+                    setWorkspaceRequestedTabId(null)
+                  }
+                  shortcutRequest={workspaceShortcutRequest}
+                  onTabClosed={handleWorkspaceTabClosed}
                   prStatusEnabled={settings?.github_pr_status ?? true}
                   prReviewPollMinutes={
                     settings?.github_pr_review_poll_minutes ?? 10
                   }
+                  copilotAccounts={copilotAccounts}
+                  copilotAccountVersion={copilotAccountVersion}
+                  copilotAccountSwitching={copilotAccountSwitching}
+                  onSwitchGlobalAccount={handleSwitchGlobalCopilotAccount}
+                  onSetProjectAccount={handleSetProjectCopilotAccount}
+                  onRefreshCopilotAccounts={refreshCopilotAccounts}
+                  onOpenCopilotLogin={handleOpenCopilotLogin}
                   t={t}
                 />
               )}
@@ -935,7 +1161,9 @@ export default function App() {
                   }
                   onJumpToSkill={jumpToSkill}
                   onOpenWorkspace={jumpToWorkspace}
-                  badgesByProject={badgesByProject}
+                  badgesByProject={aggregatedProjectBadges}
+                  copilotAccounts={copilotAccounts}
+                  onSetProjectAccount={handleSetProjectCopilotAccount}
                   onRegisterDirtyGuard={registerDirtyGuard}
                   onGuardNavigation={guardNavigation}
                 />
@@ -1008,6 +1236,11 @@ export default function App() {
                   }}
                   onNotify={notify}
                   onRegisterDirtyGuard={registerDirtyGuard}
+                  copilotAccounts={copilotAccounts}
+                  copilotAccountSwitching={copilotAccountSwitching}
+                  onSwitchGlobalAccount={handleSwitchGlobalCopilotAccount}
+                  onRefreshCopilotAccounts={refreshCopilotAccounts}
+                  onOpenCopilotLogin={handleOpenCopilotLogin}
                 />
               )}
             </>
@@ -1090,6 +1323,15 @@ export default function App() {
               <span className="text-slate-700">|</span>
             </>
           )}
+          <CopilotAccountSwitcher
+            accountsState={copilotAccounts}
+            switching={copilotAccountSwitching}
+            onSwitchGlobal={handleSwitchGlobalCopilotAccount}
+            onRefresh={refreshCopilotAccounts}
+            onAddAccount={handleOpenCopilotLogin}
+            t={t}
+          />
+          <span className="text-slate-700">|</span>
           <button
             type="button"
             onClick={handleToggleKeepAwake}
@@ -1137,7 +1379,7 @@ export default function App() {
           projects={snapshot.projects}
           sessionsByProject={sessionsByProject}
           completedNotices={completedNotices}
-          onJumpToWorkspace={jumpToWorkspace}
+          onJumpToWorkspace={(key) => jumpToWorkspace(key, true)}
           onRespondPermission={handleInboxRespondPermission}
           onMarkPeerRead={handleInboxMarkPeerRead}
           onDismissCompleted={(id) =>
@@ -1186,6 +1428,10 @@ export default function App() {
             })
           }
           onSelectTheme={handleSelectTheme}
+          copilotAccounts={copilotAccounts}
+          onSwitchCopilotAccount={(login, host) => {
+            void handleSwitchGlobalCopilotAccount(login, host);
+          }}
         />
       )}
 

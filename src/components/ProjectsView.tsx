@@ -21,6 +21,7 @@ import {
   Terminal,
   Trash2,
   Undo2,
+  User,
   X,
 } from "lucide-react";
 import type { DirtyGuardRegistration } from "../App";
@@ -28,6 +29,8 @@ import { api, pickDirectory, pickMarkdownFile } from "../api";
 import type { I18nDict } from "../i18n";
 import type {
   AgentClient,
+  CopilotAccountRef,
+  CopilotAccountsState,
   InstructionDoc,
   LibrarySnapshot,
   ProjectAgentStatusBadge,
@@ -37,6 +40,11 @@ import type {
   WorktreeStatus,
 } from "../types";
 import { AdoptWorkspaceModal } from "./AdoptWorkspaceModal";
+import {
+  accountRefKey,
+  accountRefsEqual,
+  formatAccountHostBadge,
+} from "./CopilotAccountSwitcher";
 import { EffectiveStackModal } from "./EffectiveStackModal";
 import { MarkdownEditor } from "./MarkdownEditor";
 import { OpenInMenu } from "./OpenInMenu";
@@ -53,6 +61,11 @@ interface Props {
   onJumpToSkill?: (skillId: string) => void;
   onOpenWorkspace?: (projectId: string) => void;
   badgesByProject?: Record<string, ProjectAgentStatusBadge>;
+  copilotAccounts?: CopilotAccountsState | null;
+  onSetProjectAccount?: (
+    projectId: string,
+    account: CopilotAccountRef | null,
+  ) => Promise<void>;
   onRegisterDirtyGuard?: (guard: DirtyGuardRegistration | null) => void;
   onGuardNavigation?: (action: () => void) => void;
 }
@@ -67,6 +80,8 @@ export function ProjectsView({
   onEditRepoInstruction,
   onOpenWorkspace,
   badgesByProject,
+  copilotAccounts,
+  onSetProjectAccount,
   onRegisterDirtyGuard,
   onGuardNavigation,
 }: Props) {
@@ -196,6 +211,7 @@ export function ProjectsView({
       global_instructions: [],
       repos: [],
       sync_mode: null,
+      copilot_account: null,
     };
     try {
       await api.saveProject(profile);
@@ -213,10 +229,21 @@ export function ProjectsView({
 
   async function handleSaveProject(): Promise<boolean> {
     if (!draft) return false;
+    const prevAccount = selectedSource?.copilot_account ?? null;
+    const nextAccount = draft.copilot_account ?? null;
+    const accountChanged =
+      (prevAccount === null) !== (nextAccount === null) ||
+      (prevAccount !== null &&
+        nextAccount !== null &&
+        !accountRefsEqual(prevAccount, nextAccount));
     try {
       await api.saveProject(draft);
-      await onRefresh();
-      onNotify(t.saved);
+      if (accountChanged && onSetProjectAccount) {
+        await onSetProjectAccount(draft.id, nextAccount);
+      } else {
+        await onRefresh();
+        onNotify(t.saved);
+      }
       return true;
     } catch (err) {
       onNotify(String(err), true);
@@ -975,6 +1002,71 @@ export function ProjectsView({
                       <option value="auto">{t.syncModeAuto}</option>
                       <option value="symlink">{t.syncModeSymlink}</option>
                       <option value="copy">{t.syncModeCopy}</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <span className="flex items-center gap-1 text-xs text-slate-400 mb-1.5">
+                      <User className="w-3.5 h-3.5 text-indigo-400" />
+                      {t.copilotAccountProjectLabel}
+                    </span>
+                    <select
+                      value={
+                        draft.copilot_account
+                          ? accountRefKey(draft.copilot_account)
+                          : "__global__"
+                      }
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        if (val === "__global__") {
+                          setDraft({ ...draft, copilot_account: null });
+                          return;
+                        }
+                        const picked = copilotAccounts?.accounts.find(
+                          (a) => accountRefKey(a) === val,
+                        );
+                        if (picked) {
+                          setDraft({
+                            ...draft,
+                            copilot_account: {
+                              login: picked.login,
+                              host: picked.host,
+                            },
+                          });
+                        }
+                      }}
+                      title={t.copilotAccountProjectHint}
+                      className="rounded bg-slate-950 border border-slate-700 px-2.5 py-1 text-xs font-mono text-slate-100 max-w-[260px]"
+                    >
+                      <option value="__global__">
+                        {t.copilotAccountProjectFollowsGlobalShort}
+                        {copilotAccounts?.active
+                          ? ` (@${copilotAccounts.active.login})`
+                          : ""}
+                      </option>
+                      {(copilotAccounts?.accounts ?? []).map((acc) => {
+                        const hostBadge = formatAccountHostBadge(acc.host);
+                        return (
+                          <option
+                            key={accountRefKey(acc)}
+                            value={accountRefKey(acc)}
+                          >
+                            @{acc.login}
+                            {hostBadge ? ` (${hostBadge})` : ""}
+                          </option>
+                        );
+                      })}
+                      {draft.copilot_account &&
+                        !(copilotAccounts?.accounts ?? []).some(
+                          (a) =>
+                            accountRefKey(a) ===
+                            accountRefKey(draft.copilot_account!),
+                        ) && (
+                          <option value={accountRefKey(draft.copilot_account)}>
+                            @{draft.copilot_account.login}{" "}
+                            {t.copilotAccountMissingSuffix}
+                          </option>
+                        )}
                     </select>
                   </div>
 

@@ -1,3 +1,4 @@
+use crate::model::CopilotAccountRef;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -265,6 +266,36 @@ pub struct SessionSearchHit {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CopilotAccountEntry {
+    pub login: String,
+    pub host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    pub is_active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CopilotAccountsState {
+    pub accounts: Vec<CopilotAccountEntry>,
+    pub active: Option<CopilotAccountRef>,
+    /// Name of the environment variable overriding Copilot CLI auth, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_override_var: Option<String>,
+    pub config_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CopilotAccountSwitchResult {
+    pub state: CopilotAccountsState,
+    /// Idle sessions that were stopped so they reconnect under the newly selected account.
+    #[serde(default)]
+    pub restarted_projects: Vec<String>,
+    /// Projects currently mid-turn (`Working` / `AwaitingPermission` / `Starting`) that were left running.
+    #[serde(default)]
+    pub skipped_busy_projects: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentSessionSnapshot {
     pub project_id: String,
     pub session_id: Option<String>,
@@ -272,6 +303,8 @@ pub struct AgentSessionSnapshot {
     pub last_session_id: Option<String>,
     #[serde(default)]
     pub is_cached_preview: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_account: Option<CopilotAccountRef>,
     pub cwd: String,
     pub status: AgentRunStatus,
     pub agent_name: String,

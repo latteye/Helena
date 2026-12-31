@@ -8,6 +8,7 @@ import {
   X,
 } from "lucide-react";
 import type { I18nStrings } from "../i18n";
+import { baseProjectId } from "../utils/workspaceTabs";
 import type {
   AgentSessionSnapshot,
   PeerInboxItem,
@@ -100,7 +101,8 @@ export const AttentionInbox: React.FC<Props> = ({
   }> = [];
 
   for (const snap of Object.values(sessionsByProject)) {
-    const projectName = projectNameById.get(snap.project_id) ?? snap.project_id;
+    const baseId = baseProjectId(snap.project_id);
+    const projectName = projectNameById.get(baseId) ?? baseId;
     for (const perm of snap.pending_permissions) {
       permissionItems.push({ projectId: snap.project_id, projectName, perm });
     }

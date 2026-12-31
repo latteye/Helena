@@ -1,72 +1,51 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
-  ArrowDown,
-  Bot,
-  Check,
-  ChevronDown,
-  ChevronUp,
-  Clock,
-  Columns2,
-  Copy,
-  FileCode,
-  FileDiff,
-  FolderOpen,
-  History,
-  Layers,
+  GitCompareArrows,
   Loader2,
-  MessageSquare,
-  Network,
-  Paperclip,
-  Play,
+  Pencil,
   Plus,
-  Search,
-  Send,
-  Settings2,
-  ShieldAlert,
-  ShieldCheck,
-  Sparkles,
-  Square,
+  SquareTerminal,
   Terminal,
   X,
 } from "lucide-react";
-import { api } from "../api";
-import type { I18nStrings } from "../i18n";
 import type {
   AgentRunStatus,
   AgentSessionSnapshot,
-  CopilotAccountUsage,
-  CopilotBinaryStatus,
+  CopilotAccountRef,
+  CopilotAccountsState,
   LibrarySnapshot,
-  PeerObservationPayload,
-  PendingPermission,
   ProjectAgentStatusBadge,
   ProjectProfile,
-  PromptAttachment,
-  RemoteSessionInfo,
-  SessionConfigOption,
-  SessionSearchHit,
-  WorkspaceFileEntry,
 } from "../types";
-import { CodeReviewPanel } from "./CodeReviewPanel";
-import { ComposerControlBar } from "./ComposerControlBar";
-import { ErrorBoundary } from "./ErrorBoundary";
-import { OpenInMenu } from "./OpenInMenu";
-import { SessionSearchModal } from "./SessionSearchModal";
+import type { I18nStrings } from "../i18n";
+import { api } from "../api";
 import {
-  ElapsedTimer,
-  formatTokens,
-  TimelineList,
-} from "./workspace/MessageCards";
-import { PeerCollaborationDrawer } from "./workspace/PeerCollaborationDrawer";
-import { copyTextToClipboard } from "../utils/clipboard";
+  MAIN_TAB_ID,
+  aggregateBadgesByProject,
+  createDefaultTab,
+  generateNewTabId,
+  loadProjectTabs,
+  nextTabTitle,
+  parseSessionKey,
+  saveProjectTabs,
+  sessionKeyForTab,
+  type ProjectTabsState,
+  type WorkspaceLayoutMode,
+  type WorkspaceTab,
+} from "../utils/workspaceTabs";
 import {
-  buildSlashSuggestions,
-  parseMcpListOutput,
-  tryParseDirectConfigSlash,
-  type ParsedMcpServer,
-  type SlashSuggestion,
-} from "../utils/slashCommands";
+  WorkspaceTabPane,
+  draftStorageKey,
+  statusDotClass,
+} from "./WorkspaceTabPane";
+
+export { statusDotClass };
+
+export interface WorkspaceShortcutRequest {
+  action: "new-tab" | "close-tab";
+  seq: number;
+}
 
 interface Props {
   snapshot: LibrarySnapshot;
@@ -76,93 +55,30 @@ interface Props {
   sessionsByProject: Record<string, AgentSessionSnapshot>;
   badgesByProject: Record<string, ProjectAgentStatusBadge>;
   onSnapshotUpdate: (snap: AgentSessionSnapshot) => void;
+  requestedTabId?: string | null;
+  onConsumedRequestedTab?: () => void;
+  shortcutRequest?: WorkspaceShortcutRequest | null;
+  onTabClosed?: (sessionKey: string) => void;
   prStatusEnabled?: boolean;
   prReviewPollMinutes?: number;
+  copilotAccounts?: CopilotAccountsState | null;
+  copilotAccountVersion?: number;
+  copilotAccountSwitching?: boolean;
+  onSwitchGlobalAccount?: (login: string, host: string) => Promise<void>;
+  onSetProjectAccount?: (
+    projectId: string,
+    account: CopilotAccountRef | null,
+  ) => Promise<void>;
+  onRefreshCopilotAccounts?: () => Promise<void>;
+  onOpenCopilotLogin?: () => Promise<void>;
   t: I18nStrings;
 }
 
-type LayoutMode = "chat" | "split" | "review";
-
-export function statusDotClass(status: AgentRunStatus): string {
-  switch (status) {
-    case "working":
-      return "bg-indigo-400 animate-pulse";
-    case "starting":
-      return "bg-sky-400 animate-pulse";
-    case "idle":
-      return "bg-emerald-400";
-    case "awaiting_permission":
-      return "bg-amber-400 animate-pulse";
-    case "error":
-      return "bg-rose-400";
-    case "stopped":
-    default:
-      return "bg-slate-500";
-  }
-}
-
-function statusLabel(status: AgentRunStatus, t: I18nStrings): string {
-  switch (status) {
-    case "starting":
-      return t.wsStatusStarting;
-    case "idle":
-      return t.wsStatusIdle;
-    case "working":
-      return t.wsStatusWorking;
-    case "awaiting_permission":
-      return t.wsStatusPermission;
-    case "error":
-      return t.wsStatusError;
-    case "stopped":
-    default:
-      return t.wsStatusStopped;
-  }
-}
-
-function draftStorageKey(projectId: string) {
-  return `helena.composerDraft:${projectId}`;
-}
-
-interface QueuedPrompt {
-  text: string;
-  attachments: PromptAttachment[];
-}
-
-interface PendingAttachmentItem {
-  id: string;
-  attachment: PromptAttachment;
-  previewUrl?: string;
-}
-
-const MAX_ATTACHMENTS_PER_MSG = 6;
-const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
-const MAX_TEXT_FILE_BYTES = 256 * 1024;
-
-function extractAtMention(
-  text: string,
-  cursorPos: number,
-): { start: number; end: number; query: string } | null {
-  const before = text.slice(0, cursorPos);
-  const match = /(?:^|\s)@([^\s@]*)$/.exec(before);
-  if (!match) return null;
-  const query = match[1];
-  const start = cursorPos - query.length - 1;
-  return { start, end: cursorPos, query };
-}
-
-function readFileAsDataUrl(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result ?? ""));
-    reader.onerror = () => reject(reader.error ?? new Error("Failed to read file"));
-    reader.readAsDataURL(file);
-  });
-}
-
-function formatFileSize(bytes: number): string {
-  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${bytes} B`;
+interface CloseConfirmTarget {
+  projectId: string;
+  tab: WorkspaceTab;
+  sessionKey: string;
+  isLastTab: boolean;
 }
 
 export const WorkspaceView: React.FC<Props> = ({
@@ -173,8 +89,19 @@ export const WorkspaceView: React.FC<Props> = ({
   sessionsByProject,
   badgesByProject,
   onSnapshotUpdate,
+  requestedTabId = null,
+  onConsumedRequestedTab,
+  shortcutRequest = null,
+  onTabClosed,
   prStatusEnabled = true,
   prReviewPollMinutes = 10,
+  copilotAccounts = null,
+  copilotAccountVersion = 0,
+  copilotAccountSwitching = false,
+  onSwitchGlobalAccount,
+  onSetProjectAccount,
+  onRefreshCopilotAccounts,
+  onOpenCopilotLogin,
   t,
 }) => {
   const project: ProjectProfile | null = useMemo(() => {
@@ -188,1618 +115,400 @@ export const WorkspaceView: React.FC<Props> = ({
     return snapshot.projects[0] ?? null;
   }, [snapshot.projects, selectedProjectId]);
 
-  const session: AgentSessionSnapshot | null = project
-    ? sessionsByProject[project.id] ?? null
-    : null;
-
-  const [copilotStatus, setCopilotStatus] =
-    useState<CopilotBinaryStatus | null>(null);
-  const [layoutMode, setLayoutMode] = useState<LayoutMode>("split");
-  const [peerDrawerOpen, setPeerDrawerOpen] = useState(false);
-
-  const [draftState, setDraftState] = useState<{
-    projectId: string | null;
-    text: string;
-  }>({ projectId: null, text: "" });
-  const draft =
-    draftState.projectId === (project?.id ?? null) ? draftState.text : "";
-  const setDraft = useCallback(
-    (next: string | ((prev: string) => string)) => {
-      const pid = project?.id ?? null;
-      setDraftState((prev) => {
-        const curText = prev.projectId === pid ? prev.text : "";
-        const nextText = typeof next === "function" ? next(curText) : next;
-        return { projectId: pid, text: nextText };
-      });
-    },
-    [project?.id],
-  );
-  const [queuedPrompts, setQueuedPrompts] = useState<QueuedPrompt[]>([]);
-  const [pendingAttachments, setPendingAttachments] = useState<
-    PendingAttachmentItem[]
-  >([]);
-  const [dragOverChat, setDragOverChat] = useState(false);
-  const dragDepthRef = useRef(0);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const [mentionQuery, setMentionQuery] = useState<{
-    start: number;
-    end: number;
-    query: string;
-  } | null>(null);
-  const [mentionResults, setMentionResults] = useState<WorkspaceFileEntry[]>([]);
-  const [mentionLoading, setMentionLoading] = useState(false);
-  const [mentionIndex, setMentionIndex] = useState(0);
-  const mentionItemRefs = useRef<Array<HTMLButtonElement | null>>([]);
-  const [lightboxImage, setLightboxImage] = useState<{
-    src: string;
-    name: string;
-  } | null>(null);
-  const activeProjectIdRef = useRef<string | null>(project?.id ?? null);
-  activeProjectIdRef.current = project?.id ?? null;
-  const drainingQueueRef = useRef(false);
-  const sendingRef = useRef(false);
-  const [promptHistory, setPromptHistory] = useState<string[]>([]);
-  const [historyIdx, setHistoryIdx] = useState<number>(-1);
-
-  const [actionBusy, setActionBusy] = useState(false);
-  const [errorBanner, setErrorBanner] = useState<string | null>(null);
-
-  // Slash command popup state
-  const [slashIndex, setSlashIndex] = useState(0);
-
-  // Remote session history popover
-  const [historyOpen, setHistoryOpen] = useState(false);
-  const [remoteSessions, setRemoteSessions] = useState<RemoteSessionInfo[]>([]);
-  const [loadingRemoteSessions, setLoadingRemoteSessions] = useState(false);
-  const coldProbedProjectRef = useRef<string | null>(null);
-
-  // Resizable Split Pane width (%)
-  const splitContainerRef = useRef<HTMLDivElement | null>(null);
-  const [splitPct, setSplitPct] = useState<number>(() => {
-    try {
-      const raw = Number(localStorage.getItem("helena.workspace.splitPct"));
-      if (Number.isFinite(raw) && raw >= 28 && raw <= 72) return raw;
-    } catch {
-      // ignore
-    }
-    return 46;
-  });
-  const [draggingSplit, setDraggingSplit] = useState(false);
-
-  // Resizable composer input height (px); null = auto-grow with content
-  const [composerHeight, setComposerHeight] = useState<number | null>(() => {
-    try {
-      const raw = localStorage.getItem("helena.workspace.composerHeight");
-      if (raw !== null) {
-        const parsed = Number(raw);
-        if (Number.isFinite(parsed) && parsed >= 44 && parsed <= 560) {
-          return parsed;
-        }
-      }
-    } catch {
-      // ignore
-    }
-    return null;
-  });
-  const [draggingComposer, setDraggingComposer] = useState(false);
-
-  // Default/cached ACP config options so Model & Thinking Effort are selectable before first message
-  const [defaultConfigOptions, setDefaultConfigOptions] = useState<
-    SessionConfigOption[]
-  >([]);
-  const [loadingDefaultConfig, setLoadingDefaultConfig] = useState(false);
-  const [pendingConfigByProject, setPendingConfigByProject] = useState<
-    Record<string, Record<string, string>>
+  const [tabsByProject, setTabsByProject] = useState<
+    Record<string, ProjectTabsState>
   >({});
-  const pendingConfigRef = useRef<Record<string, Record<string, string>>>({});
-  pendingConfigRef.current = pendingConfigByProject;
-
-  // GitHub Copilot monthly account quota (separate from current session context)
-  const [accountUsage, setAccountUsage] = useState<CopilotAccountUsage | null>(
-    null,
-  );
-  const [accountUsageLoading, setAccountUsageLoading] = useState(false);
-  const [accountUsageError, setAccountUsageError] = useState<string | null>(
-    null,
+  const [tabResetNonces, setTabResetNonces] = useState<Record<string, number>>(
+    {},
   );
 
-  // Live Review changed-file badge & auto-refresh after agent turn
-  const [reviewChangedCount, setReviewChangedCount] = useState<number | null>(
+  // Inline tab rename state
+  const [renamingTabId, setRenamingTabId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+  const renameInputRef = useRef<HTMLInputElement | null>(null);
+  const renameImeComposingRef = useRef(false);
+  const renameLastCompEndRef = useRef(0);
+
+  // Right-click tab context menu state
+  const [tabContextMenu, setTabContextMenu] = useState<{
+    tab: WorkspaceTab;
+    x: number;
+    y: number;
+  } | null>(null);
+  const tabContextMenuRef = useRef<HTMLDivElement | null>(null);
+
+  // Close-tab confirmation modal state (mandatory before closing any tab)
+  const [closeConfirm, setCloseConfirm] = useState<CloseConfirmTarget | null>(
     null,
   );
-  const [reviewRefreshTick, setReviewRefreshTick] = useState(0);
-  const prevRunStatusRef = useRef<AgentRunStatus | null>(null);
+  const [closingTabBusy, setClosingTabBusy] = useState(false);
 
-  // Quick-action copy path feedback
-  const [pathCopied, setPathCopied] = useState(false);
+  // Cross-project search hit resume handoff
+  const [pendingCrossProjectResume, setPendingCrossProjectResume] = useState<{
+    projectId: string;
+    sessionId: string;
+  } | null>(null);
 
-  // Peer collaboration drawer state
-  const [peerTargetId, setPeerTargetId] = useState<string>("");
-  const [peerMsgText, setPeerMsgText] = useState("");
-  const [peerMode, setPeerMode] = useState<"ask" | "delegate" | "review">("ask");
-  const [peerIncludeContext, setPeerIncludeContext] = useState(false);
-  const [peerDeliverToAgent, setPeerDeliverToAgent] = useState(true);
-  const peerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const [peerWaitReply, setPeerWaitReply] = useState(false);
-  const [peerBusy, setPeerBusy] = useState(false);
-  const [peerObservation, setPeerObservation] =
-    useState<PeerObservationPayload | null>(null);
-  const [peerObserveLoading, setPeerObserveLoading] = useState<string | null>(
-    null,
+  const lastHandledShortcutSeqRef = useRef<number>(0);
+
+  // Aggregated project-level badges for the project switcher & Peer drawer
+  const aggregatedProjectBadges = useMemo(
+    () => aggregateBadgesByProject(badgesByProject),
+    [badgesByProject],
   );
 
-  // Smart auto-scroll lock
-  const scrollRef = useRef<HTMLDivElement | null>(null);
-  const [autoScrollLocked, setAutoScrollLocked] = useState(true);
-  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const ensureProjectTabsLoaded = useCallback(
+    (projectId: string): ProjectTabsState => {
+      const existing = tabsByProject[projectId];
+      if (existing && existing.tabs.length > 0) return existing;
+      return loadProjectTabs(projectId, t.wsTabDefaultName);
+    },
+    [tabsByProject, t.wsTabDefaultName],
+  );
 
-  // Check copilot CLI availability once
-  useEffect(() => {
-    api
-      .checkCopilotStatus()
-      .then(setCopilotStatus)
-      .catch(() =>
-        setCopilotStatus({ found: false, binary_path: null, version: null }),
-      );
-  }, []);
-
-  // Load session snapshot when project changes
+  // Load tabs for the active project on first visit
   useEffect(() => {
     if (!project) return;
-    let cancelled = false;
-    api
-      .agentGetSession(project.id)
-      .then((snap) => {
-        if (!cancelled) onSnapshotUpdate(snap);
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [project?.id, onSnapshotUpdate]);
+    setTabsByProject((prev) => {
+      if (prev[project.id]?.tabs.length) return prev;
+      return {
+        ...prev,
+        [project.id]: loadProjectTabs(project.id, t.wsTabDefaultName),
+      };
+    });
+  }, [project?.id, t.wsTabDefaultName]);
 
-  // Restore unsent draft per project
+  // Reconcile any live secondary tab session keys from backend that aren't in local tab state yet
   useEffect(() => {
-    drainingQueueRef.current = false;
-    sendingRef.current = false;
-    if (!project) {
-      setDraftState({ projectId: null, text: "" });
-      return;
-    }
-    let stored = "";
-    try {
-      stored = localStorage.getItem(draftStorageKey(project.id)) ?? "";
-    } catch {
-      stored = "";
-    }
-    setDraftState({ projectId: project.id, text: stored });
-    setQueuedPrompts([]);
-    setPendingAttachments([]);
-    setMentionQuery(null);
-    setMentionResults([]);
-    setMentionIndex(0);
-    setDragOverChat(false);
-    dragDepthRef.current = 0;
-    setLightboxImage(null);
-    setHistoryIdx(-1);
-    setErrorBanner(null);
-    setHistoryOpen(false);
-    setRemoteSessions([]);
-    coldProbedProjectRef.current = null;
-    setPeerObservation(null);
-    setMcpServers([]);
-    setMcpRawOutput("");
-    mcpAutoFetchedSessionRef.current = null;
-    setSlashDismissed(false);
-    setInSessionSearchOpen(false);
-    setInSessionQuery("");
-    setInSessionMatchIdx(0);
-  }, [project?.id]);
-
-  // Refresh changed-file count across project review repos
-  const refreshReviewBadge = useCallback(async (projectId: string) => {
-    try {
-      const repos = await api.listProjectReviewRepos(projectId);
-      if (activeProjectIdRef.current !== projectId) return;
-      if (repos.length === 0) {
-        setReviewChangedCount(0);
-        return;
-      }
-      const counts = await Promise.all(
-        repos.slice(0, 6).map(async (r) => {
-          try {
-            const diff = await api.getReviewDiffSummary(
-              r.path,
-              "working_tree",
-              r.default_base_ref || null,
-            );
-            return diff.files.length;
-          } catch {
-            return 0;
-          }
-        }),
-      );
-      if (activeProjectIdRef.current !== projectId) return;
-      setReviewChangedCount(counts.reduce((a, b) => a + b, 0));
-    } catch {
-      if (activeProjectIdRef.current === projectId) {
-        setReviewChangedCount(null);
+    if (!project) return;
+    const missingTabIds: string[] = [];
+    const knownKeys = new Set<string>([
+      ...Object.keys(sessionsByProject),
+      ...Object.keys(badgesByProject),
+    ]);
+    const current = tabsByProject[project.id];
+    const existingIds = new Set((current?.tabs ?? []).map((tb) => tb.id));
+    for (const key of knownKeys) {
+      const parsed = parseSessionKey(key);
+      if (parsed.projectId !== project.id) continue;
+      if (parsed.tabId === MAIN_TAB_ID) continue;
+      const badge = badgesByProject[key];
+      const sess = sessionsByProject[key];
+      const hasContent =
+        (badge && badge.status !== "stopped") ||
+        (sess && (sess.status !== "stopped" || sess.timeline.length > 0));
+      if (hasContent && !existingIds.has(parsed.tabId)) {
+        missingTabIds.push(parsed.tabId);
       }
     }
-  }, []);
+    if (missingTabIds.length === 0) return;
 
-  useEffect(() => {
-    if (!project) {
-      setReviewChangedCount(null);
-      return;
-    }
-    refreshReviewBadge(project.id);
-  }, [project?.id, refreshReviewBadge]);
-
-  const refreshAccountUsage = useCallback(async () => {
-    setAccountUsageLoading(true);
-    setAccountUsageError(null);
-    try {
-      const data = await api.agentGetAccountUsage();
-      setAccountUsage(data);
-    } catch (err) {
-      setAccountUsageError(String(err));
-    } finally {
-      setAccountUsageLoading(false);
-    }
-  }, []);
-
-  // Load GitHub Copilot monthly account quota on mount (works even without an active session)
-  useEffect(() => {
-    void refreshAccountUsage();
-  }, [refreshAccountUsage]);
-
-  // Keep defaultConfigOptions populated so Model/Effort can be selected before sending any message
-  useEffect(() => {
-    if (session?.config_options && session.config_options.length > 0) {
-      setDefaultConfigOptions(session.config_options);
-      return;
-    }
-    if (!project || copilotStatus?.found === false) return;
-    if (defaultConfigOptions.length > 0) return;
-    let cancelled = false;
-    setLoadingDefaultConfig(true);
-    api
-      .agentGetConfigOptions(project.id)
-      .then((opts) => {
-        if (!cancelled && opts.length > 0) {
-          setDefaultConfigOptions(opts);
-        }
-      })
-      .catch(() => {
-        // Non-fatal: will populate when session starts
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingDefaultConfig(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [
-    project?.id,
-    copilotStatus?.found,
-    session?.config_options,
-    defaultConfigOptions.length,
-  ]);
-
-  // Auto-refresh Code Review badge + diff panel + Copilot account quota when Agent finishes a turn
-  useEffect(() => {
-    const cur = session?.status ?? "stopped";
-    const prev = prevRunStatusRef.current;
-    prevRunStatusRef.current = cur;
-    if (
-      project &&
-      (prev === "working" || prev === "awaiting_permission") &&
-      (cur === "idle" || cur === "stopped")
-    ) {
-      refreshReviewBadge(project.id);
-      setReviewRefreshTick((n) => n + 1);
-      void refreshAccountUsage();
-    }
-  }, [project, session?.status, refreshReviewBadge, refreshAccountUsage]);
-
-  // Cold-probe recent ACP sessions once when opening a stopped project with empty timeline
-  useEffect(() => {
-    if (
-      !project ||
-      !project.workspace_path ||
-      copilotStatus?.found === false ||
-      !session ||
-      session.status !== "stopped" ||
-      session.timeline.length > 0
-    ) {
-      return;
-    }
-    if (coldProbedProjectRef.current === project.id) return;
-    coldProbedProjectRef.current = project.id;
-    let cancelled = false;
-    setLoadingRemoteSessions(true);
-    api
-      .agentListRemoteSessions(project.id)
-      .then((list) => {
-        if (!cancelled) setRemoteSessions(list);
-      })
-      .catch(() => {})
-      .finally(() => {
-        if (!cancelled) setLoadingRemoteSessions(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [
-    project?.id,
-    project?.workspace_path,
-    copilotStatus?.found,
-    session?.status,
-    session?.timeline.length,
-  ]);
-
-  // Drag-resize split pane handler
-  const handleSplitPointerDown = useCallback(
-    (e: React.PointerEvent<HTMLDivElement>) => {
-      e.preventDefault();
-      const container = splitContainerRef.current;
-      if (!container) return;
-      setDraggingSplit(true);
-      const onMove = (ev: PointerEvent) => {
-        const rect = container.getBoundingClientRect();
-        if (rect.width <= 0) return;
-        const pct = ((ev.clientX - rect.left) / rect.width) * 100;
-        const clamped = Math.max(28, Math.min(72, Math.round(pct * 10) / 10));
-        setSplitPct(clamped);
-      };
-      const onUp = () => {
-        setDraggingSplit(false);
-        window.removeEventListener("pointermove", onMove);
-        window.removeEventListener("pointerup", onUp);
-        setSplitPct((latest) => {
-          try {
-            localStorage.setItem("helena.workspace.splitPct", String(latest));
-          } catch {
-            // ignore
-          }
-          return latest;
-        });
-      };
-      window.addEventListener("pointermove", onMove);
-      window.addEventListener("pointerup", onUp);
-    },
-    [],
-  );
-
-  const handleResetSplit = useCallback(() => {
-    setSplitPct(46);
-    try {
-      localStorage.setItem("helena.workspace.splitPct", "46");
-    } catch {
-      // ignore
-    }
-  }, []);
-
-  // Drag-resize composer textarea height (drag upward to grow)
-  const handleComposerResizePointerDown = useCallback(
-    (e: React.PointerEvent<HTMLDivElement>) => {
-      e.preventDefault();
-      const startY = e.clientY;
-      const startHeight =
-        textareaRef.current?.getBoundingClientRect().height ??
-        composerHeight ??
-        56;
-      const maxH = Math.min(560, Math.max(200, Math.round(window.innerHeight * 0.6)));
-      setDraggingComposer(true);
-      const onMove = (ev: PointerEvent) => {
-        const deltaY = startY - ev.clientY;
-        const next = Math.max(44, Math.min(maxH, Math.round(startHeight + deltaY)));
-        setComposerHeight(next);
-      };
-      const onUp = () => {
-        setDraggingComposer(false);
-        window.removeEventListener("pointermove", onMove);
-        window.removeEventListener("pointerup", onUp);
-        setComposerHeight((latest) => {
-          if (latest !== null) {
-            try {
-              localStorage.setItem(
-                "helena.workspace.composerHeight",
-                String(latest),
-              );
-            } catch {
-              // ignore
-            }
-          }
-          return latest;
-        });
-      };
-      window.addEventListener("pointermove", onMove);
-      window.addEventListener("pointerup", onUp);
-    },
-    [composerHeight],
-  );
-
-  const handleResetComposerHeight = useCallback(() => {
-    setComposerHeight(null);
-    try {
-      localStorage.removeItem("helena.workspace.composerHeight");
-    } catch {
-      // ignore
-    }
-  }, []);
-
-  // Persist draft on edit (only after draft belongs to current project)
-  useEffect(() => {
-    if (!project || draftState.projectId !== project.id) return;
-    try {
-      if (draftState.text) {
-        localStorage.setItem(draftStorageKey(project.id), draftState.text);
-      } else {
-        localStorage.removeItem(draftStorageKey(project.id));
-      }
-    } catch {
-      // ignore
-    }
-  }, [project?.id, draftState]);
-
-  // Auto-dispatch queued follow-up prompts one-at-a-time when agent returns to idle
-  useEffect(() => {
-    if (!project || !session) return;
-    if (session.status !== "idle") {
-      drainingQueueRef.current = false;
-      return;
-    }
-    if (queuedPrompts.length === 0 || drainingQueueRef.current) return;
-    drainingQueueRef.current = true;
-    const targetProjectId = project.id;
-    const [next, ...rest] = queuedPrompts;
-    setQueuedPrompts(rest);
-    api
-      .agentSendPrompt(targetProjectId, next.text, next.attachments)
-      .then((snap) => {
-        onSnapshotUpdate(snap);
-      })
-      .catch((err) => {
-        if (activeProjectIdRef.current === targetProjectId) {
-          setErrorBanner(String(err));
-        }
-      })
-      .finally(() => {
-        drainingQueueRef.current = false;
-      });
-  }, [project, session?.status, queuedPrompts, onSnapshotUpdate]);
-
-  // Smart auto-scroll when timeline updates
-  useEffect(() => {
-    if (!autoScrollLocked || !scrollRef.current) return;
-    scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-  }, [
-    session?.timeline,
-    session?.pending_permissions,
-    autoScrollLocked,
-    project?.id,
-  ]);
-
-  const handleTimelineScroll = () => {
-    const el = scrollRef.current;
-    if (!el) return;
-    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    setAutoScrollLocked(distFromBottom < 64);
-  };
-
-  const scrollToBottom = () => {
-    if (scrollRef.current) {
-      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-    }
-    setAutoScrollLocked(true);
-  };
-
-  // Auto-resize composer textarea cleanly when in auto-height mode; respect manual height otherwise
-  useEffect(() => {
-    const el = textareaRef.current;
-    if (!el) return;
-    if (composerHeight !== null) {
-      el.style.height = `${composerHeight}px`;
-      el.style.overflowY = "auto";
-      return;
-    }
-    el.style.height = "auto";
-    const maxAutoHeight = 220;
-    const nextHeight = Math.min(el.scrollHeight, maxAutoHeight);
-    el.style.height = `${nextHeight}px`;
-    el.style.overflowY = el.scrollHeight > maxAutoHeight ? "auto" : "hidden";
-  }, [draft, composerHeight, layoutMode, splitPct]);
-
-  const otherProjects = useMemo(
-    () => snapshot.projects.filter((p) => p.id !== project?.id),
-    [snapshot.projects, project?.id],
-  );
-
-  useEffect(() => {
-    if (otherProjects.length === 0) {
-      setPeerTargetId("");
-    } else if (!otherProjects.some((p) => p.id === peerTargetId)) {
-      setPeerTargetId(otherProjects[0].id);
-    }
-  }, [otherProjects, peerTargetId]);
-
-  const [slashDismissed, setSlashDismissed] = useState(false);
-  const slashItemRefs = useRef<Array<HTMLButtonElement | null>>([]);
-  const [mcpServers, setMcpServers] = useState<ParsedMcpServer[]>([]);
-  const [mcpRawOutput, setMcpRawOutput] = useState("");
-  const [mcpLoading, setMcpLoading] = useState(false);
-  const mcpAutoFetchedSessionRef = useRef<string | null>(null);
-
-  // Stage 3: In-session search & cross-session history search
-  const [inSessionSearchOpen, setInSessionSearchOpen] = useState(false);
-  const [inSessionQuery, setInSessionQuery] = useState("");
-  const [inSessionMatchIdx, setInSessionMatchIdx] = useState(0);
-  const inSessionInputRef = useRef<HTMLInputElement | null>(null);
-  const [historySearchOpen, setHistorySearchOpen] = useState(false);
-  const pendingResumeRef = useRef<{ projectId: string; sessionId: string } | null>(null);
-
-  const inSessionMatchIds = useMemo(() => {
-    const q = inSessionQuery.trim().toLowerCase();
-    if (!q || !session) return [];
-    const ids: string[] = [];
-    for (const item of session.timeline) {
-      let matched = false;
-      if (item.kind === "user" || item.kind === "system") {
-        matched = item.text.toLowerCase().includes(q);
-      } else if (item.kind === "peer_notice") {
-        matched =
-          item.summary.toLowerCase().includes(q) ||
-          item.content.toLowerCase().includes(q) ||
-          item.peer_project_name.toLowerCase().includes(q);
-      } else if (item.kind === "assistant") {
-        matched =
-          item.text.toLowerCase().includes(q) ||
-          item.thought.toLowerCase().includes(q) ||
-          item.tool_calls.some(
-            (tc) =>
-              tc.title.toLowerCase().includes(q) ||
-              tc.input_preview.toLowerCase().includes(q) ||
-              tc.output_preview.toLowerCase().includes(q),
+    setTabsByProject((prev) => {
+      const base =
+        prev[project.id] ?? loadProjectTabs(project.id, t.wsTabDefaultName);
+      const nextTabs = [...base.tabs];
+      for (const tid of missingTabIds) {
+        if (!nextTabs.some((tb) => tb.id === tid)) {
+          nextTabs.push(
+            createDefaultTab(nextTabTitle(nextTabs, t.wsTabDefaultName), tid),
           );
+        }
       }
-      if (matched) ids.push(item.id);
-    }
-    return ids;
-  }, [inSessionQuery, session]);
+      const nextState: ProjectTabsState = { ...base, tabs: nextTabs };
+      saveProjectTabs(project.id, nextState);
+      return { ...prev, [project.id]: nextState };
+    });
+  }, [
+    project?.id,
+    sessionsByProject,
+    badgesByProject,
+    tabsByProject,
+    t.wsTabDefaultName,
+  ]);
 
-  const inSessionMatchSet = useMemo(
-    () => new Set(inSessionMatchIds),
-    [inSessionMatchIds],
+  const updateProjectTabs = useCallback(
+    (
+      projectId: string,
+      updater: (prev: ProjectTabsState) => ProjectTabsState,
+    ) => {
+      setTabsByProject((prev) => {
+        const cur =
+          prev[projectId] ?? loadProjectTabs(projectId, t.wsTabDefaultName);
+        const next = updater(cur);
+        saveProjectTabs(projectId, next);
+        return { ...prev, [projectId]: next };
+      });
+    },
+    [t.wsTabDefaultName],
   );
 
-  const activeInSessionMatchId =
-    inSessionMatchIds.length > 0
-      ? inSessionMatchIds[
-          ((inSessionMatchIdx % inSessionMatchIds.length) +
-            inSessionMatchIds.length) %
-            inSessionMatchIds.length
-        ]
-      : null;
-
+  // Switch to a specific requested tab (e.g. from AttentionInbox or notification)
   useEffect(() => {
-    setInSessionMatchIdx(0);
-  }, [inSessionQuery]);
+    if (!project || !requestedTabId) return;
+    updateProjectTabs(project.id, (cur) => {
+      if (cur.tabs.some((tb) => tb.id === requestedTabId)) {
+        return { ...cur, activeTabId: requestedTabId };
+      }
+      const created = createDefaultTab(
+        nextTabTitle(cur.tabs, t.wsTabDefaultName),
+        requestedTabId,
+      );
+      return {
+        tabs: [...cur.tabs, created],
+        activeTabId: created.id,
+      };
+    });
+    onConsumedRequestedTab?.();
+  }, [
+    project?.id,
+    requestedTabId,
+    updateProjectTabs,
+    t.wsTabDefaultName,
+    onConsumedRequestedTab,
+  ]);
 
-  useEffect(() => {
-    if (!inSessionSearchOpen || !activeInSessionMatchId || !scrollRef.current) {
-      return;
-    }
-    const target = scrollRef.current.querySelector(
-      `[data-timeline-id="${CSS.escape(activeInSessionMatchId)}"]`,
+  const currentTabsState: ProjectTabsState | null = useMemo(() => {
+    if (!project) return null;
+    return ensureProjectTabsLoaded(project.id);
+  }, [project, ensureProjectTabsLoaded]);
+
+  const activeTab: WorkspaceTab | null = useMemo(() => {
+    if (!currentTabsState) return null;
+    return (
+      currentTabsState.tabs.find(
+        (tb) => tb.id === currentTabsState.activeTabId,
+      ) ??
+      currentTabsState.tabs[0] ??
+      null
     );
-    if (target) {
-      target.scrollIntoView({ behavior: "smooth", block: "center" });
-    }
-  }, [inSessionSearchOpen, activeInSessionMatchId, inSessionMatchIdx]);
+  }, [currentTabsState]);
 
-  // Global keyboard shortcuts inside Workspace: Cmd/Ctrl+F (in-session), Cmd/Ctrl+Shift+F (cross-session history)
+  const handleCreateTab = useCallback(() => {
+    if (!project) return;
+    updateProjectTabs(project.id, (cur) => {
+      const newTab = createDefaultTab(
+        nextTabTitle(cur.tabs, t.wsTabDefaultName),
+        generateNewTabId(),
+      );
+      return {
+        tabs: [...cur.tabs, newTab],
+        activeTabId: newTab.id,
+      };
+    });
+  }, [project, updateProjectTabs, t.wsTabDefaultName]);
+
+  const handleRequestCloseTab = useCallback(
+    (tab: WorkspaceTab) => {
+      if (!project || !currentTabsState) return;
+      // Never bypass confirmation or auto-confirm if dialog is already open
+      if (closeConfirm) return;
+      const sessionKey = sessionKeyForTab(project.id, tab.id);
+      setCloseConfirm({
+        projectId: project.id,
+        tab,
+        sessionKey,
+        isLastTab: currentTabsState.tabs.length <= 1,
+      });
+    },
+    [project, currentTabsState, closeConfirm],
+  );
+
+  const handleConfirmCloseTab = useCallback(async () => {
+    if (!closeConfirm || closingTabBusy) return;
+    const { projectId, tab, sessionKey, isLastTab } = closeConfirm;
+    setClosingTabBusy(true);
+    try {
+      await Promise.allSettled([
+        api.agentCloseTabSession(sessionKey),
+        api.terminalCloseScope(sessionKey),
+      ]);
+      try {
+        localStorage.removeItem(draftStorageKey(sessionKey));
+      } catch {
+        // ignore storage errors
+      }
+      onTabClosed?.(sessionKey);
+
+      if (isLastTab) {
+        const freshTab = createDefaultTab(
+          t.wsTabDefaultName.replace("{n}", "1"),
+          MAIN_TAB_ID,
+        );
+        updateProjectTabs(projectId, () => ({
+          tabs: [freshTab],
+          activeTabId: freshTab.id,
+        }));
+        const freshKey = sessionKeyForTab(projectId, freshTab.id);
+        setTabResetNonces((prev) => ({
+          ...prev,
+          [freshKey]: (prev[freshKey] ?? 0) + 1,
+        }));
+      } else {
+        updateProjectTabs(projectId, (cur) => {
+          const idx = cur.tabs.findIndex((tb) => tb.id === tab.id);
+          const remaining = cur.tabs.filter((tb) => tb.id !== tab.id);
+          if (remaining.length === 0) {
+            const freshTab = createDefaultTab(
+              t.wsTabDefaultName.replace("{n}", "1"),
+              MAIN_TAB_ID,
+            );
+            return { tabs: [freshTab], activeTabId: freshTab.id };
+          }
+          const nextActive =
+            cur.activeTabId === tab.id
+              ? remaining[Math.max(0, idx - 1)]?.id ?? remaining[0].id
+              : cur.activeTabId;
+          return {
+            tabs: remaining,
+            activeTabId: nextActive,
+          };
+        });
+      }
+      setCloseConfirm(null);
+    } finally {
+      setClosingTabBusy(false);
+    }
+  }, [
+    closeConfirm,
+    closingTabBusy,
+    onTabClosed,
+    updateProjectTabs,
+    t.wsTabDefaultName,
+  ]);
+
+  // Handle shortcut requests forwarded from macOS native menu (Cmd+T / Cmd+W) or keyboard fallback
   useEffect(() => {
+    if (!shortcutRequest) return;
+    if (shortcutRequest.seq <= lastHandledShortcutSeqRef.current) return;
+    lastHandledShortcutSeqRef.current = shortcutRequest.seq;
+    if (!project) return;
+
+    if (shortcutRequest.action === "new-tab") {
+      if (!closeConfirm) {
+        handleCreateTab();
+      }
+    } else if (shortcutRequest.action === "close-tab") {
+      if (activeTab && !closeConfirm) {
+        handleRequestCloseTab(activeTab);
+      }
+    }
+  }, [
+    shortcutRequest,
+    project,
+    activeTab,
+    closeConfirm,
+    handleCreateTab,
+    handleRequestCloseTab,
+  ]);
+
+  // Escape dismisses the Close Tab confirmation modal
+  useEffect(() => {
+    if (!closeConfirm) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
-      if (e.key.toLowerCase() !== "f") return;
-      if (e.shiftKey) {
+      if (e.key === "Escape" && !closingTabBusy) {
         e.preventDefault();
-        setHistorySearchOpen(true);
-      } else if (layoutMode !== "review") {
-        e.preventDefault();
-        setInSessionSearchOpen(true);
-        window.setTimeout(() => {
-          inSessionInputRef.current?.focus();
-          inSessionInputRef.current?.select();
-        }, 20);
+        setCloseConfirm(null);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [layoutMode]);
+  }, [closeConfirm, closingTabBusy]);
 
-  const runSilentSlashCommand = useCallback(
-    async (command: string): Promise<string> => {
-      if (!project) {
-        throw new Error("No active project");
-      }
-      return api.agentRunSlashCommand(project.id, command);
-    },
-    [project],
-  );
-
-  const refreshMcpServers = useCallback(async () => {
-    if (!project) return;
-    const targetId = project.id;
-    setMcpLoading(true);
-    try {
-      const out = await api.agentRunSlashCommand(targetId, "/mcp list");
-      if (activeProjectIdRef.current !== targetId) return;
-      setMcpRawOutput(out);
-      setMcpServers(parseMcpListOutput(out));
-    } finally {
-      if (activeProjectIdRef.current === targetId) {
-        setMcpLoading(false);
-      }
-    }
-  }, [project]);
-
-  // Silently prime the MCP server list once per live ACP session when it first becomes idle
+  // Dismiss tab context menu on outside click, Escape, scroll, or blur
   useEffect(() => {
-    if (
-      !project ||
-      !session ||
-      session.status !== "idle" ||
-      !session.session_id
-    ) {
-      return;
-    }
-    const key = `${project.id}:${session.session_id}`;
-    if (mcpAutoFetchedSessionRef.current === key) return;
-    mcpAutoFetchedSessionRef.current = key;
-    refreshMcpServers().catch(() => {
-      // Non-fatal: user can still manually refresh inside the MCP popover
-    });
-  }, [project, session?.status, session?.session_id, refreshMcpServers]);
-
-  const effectiveConfigOptions = useMemo(() => {
-    const isSessionLive =
-      session?.status === "idle" ||
-      session?.status === "working" ||
-      session?.status === "awaiting_permission";
-    if (isSessionLive && session?.config_options && session.config_options.length > 0) {
-      return session.config_options;
-    }
-    const base =
-      session?.config_options && session.config_options.length > 0
-        ? session.config_options
-        : defaultConfigOptions;
-    const overrides = project ? pendingConfigByProject[project.id] : undefined;
-    if (!overrides || Object.keys(overrides).length === 0) {
-      return base;
-    }
-    return base.map((opt) =>
-      overrides[opt.id] ? { ...opt, current_value: overrides[opt.id] } : opt,
-    );
-  }, [session?.status, session?.config_options, defaultConfigOptions, project, pendingConfigByProject]);
-
-  const applyPendingConfigOverrides = useCallback(
-    async (
-      projectId: string,
-      startedSnap: AgentSessionSnapshot,
-    ): Promise<AgentSessionSnapshot> => {
-      const overrides = pendingConfigRef.current[projectId];
-      if (!overrides || Object.keys(overrides).length === 0) {
-        return startedSnap;
+    if (!tabContextMenu) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (
+        tabContextMenuRef.current &&
+        !tabContextMenuRef.current.contains(e.target as Node)
+      ) {
+        setTabContextMenu(null);
       }
-      // Clear pending map immediately so duplicate starts don't replay stale overrides
-      setPendingConfigByProject((prev) => {
-        const next = { ...prev };
-        delete next[projectId];
-        return next;
-      });
-
-      const orderPriority = (id: string) =>
-        id === "model" ? 0 : id === "reasoning_effort" ? 1 : 2;
-      const entries = Object.entries(overrides).sort(
-        ([a], [b]) => orderPriority(a) - orderPriority(b),
-      );
-
-      let latestSnap = startedSnap;
-      for (const [configId, value] of entries) {
-        const current = latestSnap.config_options.find((o) => o.id === configId);
-        if (current && current.current_value === value) continue;
-        try {
-          latestSnap = await api.agentSetConfigOption(projectId, configId, value);
-          onSnapshotUpdate(latestSnap);
-        } catch {
-          // E.g. chosen reasoning_effort not supported by selected model; skip cleanly
-        }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setTabContextMenu(null);
       }
-      return latestSnap;
-    },
-    [onSnapshotUpdate],
-  );
-
-  const slashSuggestions = useMemo(() => {
-    if (slashDismissed || !project) return [];
-    return buildSlashSuggestions({
-      draft,
-      availableCommands: session?.available_commands ?? [],
-      configOptions: effectiveConfigOptions,
-      projectSkillIds: project.skills,
-      librarySkills: snapshot.skills,
-      mcpServers,
-    });
-  }, [
-    slashDismissed,
-    project,
-    draft,
-    session?.available_commands,
-    effectiveConfigOptions,
-    snapshot.skills,
-    mcpServers,
-  ]);
-
-  useEffect(() => {
-    setSlashIndex(0);
-  }, [slashSuggestions.length, draft]);
-
-  useEffect(() => {
-    const el = slashItemRefs.current[slashIndex];
-    if (el) {
-      el.scrollIntoView({ block: "nearest" });
-    }
-  }, [slashIndex]);
-
-  const handleStartSession = async (resumeSessionId?: string | null) => {
-    if (!project) return;
-    setActionBusy(true);
-    setErrorBanner(null);
-    setHistoryOpen(false);
-    try {
-      const snap = await api.agentStartSession(project.id, resumeSessionId);
-      onSnapshotUpdate(snap);
-      await applyPendingConfigOverrides(project.id, snap);
-    } catch (err) {
-      setErrorBanner(String(err));
-    } finally {
-      setActionBusy(false);
-    }
-  };
-
-  // Auto-resume a session selected from cross-project history search after switching project
-  useEffect(() => {
-    const pending = pendingResumeRef.current;
-    if (!pending || !project || pending.projectId !== project.id) return;
-    pendingResumeRef.current = null;
-    void handleStartSession(pending.sessionId);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [project?.id]);
-
-  const handleSelectSearchHit = useCallback(
-    (hit: SessionSearchHit) => {
-      if (!hit.project_id) return;
-      if (project && hit.project_id === project.id) {
-        void handleStartSession(hit.session_id);
-      } else {
-        pendingResumeRef.current = {
-          projectId: hit.project_id,
-          sessionId: hit.session_id,
-        };
-        onSelectProject(hit.project_id);
-      }
-    },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [project?.id, onSelectProject],
-  );
-
-  const handleStopSession = async () => {
-    if (!project) return;
-    setActionBusy(true);
-    setErrorBanner(null);
-    try {
-      const snap = await api.agentStopSession(project.id);
-      onSnapshotUpdate(snap);
-    } catch (err) {
-      setErrorBanner(String(err));
-    } finally {
-      setActionBusy(false);
-    }
-  };
-
-  const handleClearCachedPreview = async () => {
-    if (!project) return;
-    setErrorBanner(null);
-    try {
-      const snap = await api.agentClearSessionCache(project.id);
-      onSnapshotUpdate(snap);
-    } catch (err) {
-      setErrorBanner(String(err));
-    }
-  };
-
-  const handleOpenFolder = async () => {
-    if (!project?.workspace_path) return;
-    try {
-      await api.openInFileManager(project.workspace_path);
-    } catch (err) {
-      setErrorBanner(String(err));
-    }
-  };
-
-  const handleOpenTerminal = async () => {
-    if (!project?.workspace_path) return;
-    try {
-      await api.openInTerminal(project.workspace_path);
-    } catch (err) {
-      setErrorBanner(String(err));
-    }
-  };
-
-  const handleCopyWorkspacePath = () => {
-    if (!project?.workspace_path) return;
-    void copyTextToClipboard(project.workspace_path).then((ok) => {
-      if (!ok) return;
-      setPathCopied(true);
-      setTimeout(() => setPathCopied(false), 1500);
-    });
-  };
-
-  const handleOpenSessionHistory = async () => {
-    if (!project) return;
-    if (historyOpen) {
-      setHistoryOpen(false);
-      return;
-    }
-    setHistoryOpen(true);
-    setLoadingRemoteSessions(true);
-    try {
-      const list = await api.agentListRemoteSessions(project.id);
-      setRemoteSessions(list);
-    } catch (err) {
-      setErrorBanner(String(err));
-      setRemoteSessions([]);
-    } finally {
-      setLoadingRemoteSessions(false);
-    }
-  };
-
-  const handleConfigChange = async (configId: string, value: string) => {
-    if (!project) return;
-    setErrorBanner(null);
-    const isSessionLive =
-      session?.status === "idle" ||
-      session?.status === "working" ||
-      session?.status === "awaiting_permission";
-    if (!isSessionLive) {
-      setPendingConfigByProject((prev) => ({
-        ...prev,
-        [project.id]: {
-          ...(prev[project.id] ?? {}),
-          [configId]: value,
-        },
-      }));
-      return;
-    }
-    try {
-      const snap = await api.agentSetConfigOption(project.id, configId, value);
-      onSnapshotUpdate(snap);
-    } catch (err) {
-      setErrorBanner(String(err));
-    }
-  };
-
-  // Debounced workspace file search for @file mentions
-  useEffect(() => {
-    if (!mentionQuery || !project?.id || !project.workspace_path) {
-      setMentionResults([]);
-      setMentionLoading(false);
-      return;
-    }
-    let cancelled = false;
-    setMentionLoading(true);
-    const timer = window.setTimeout(() => {
-      api
-        .workspaceListFiles(project.id, mentionQuery.query, 40)
-        .then((files) => {
-          if (!cancelled) {
-            setMentionResults(files);
-            setMentionIndex(0);
-          }
-        })
-        .catch(() => {
-          if (!cancelled) setMentionResults([]);
-        })
-        .finally(() => {
-          if (!cancelled) setMentionLoading(false);
-        });
-    }, 100);
+    };
+    const onDismiss = () => setTabContextMenu(null);
+    document.addEventListener("mousedown", onMouseDown);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("blur", onDismiss);
+    window.addEventListener("resize", onDismiss);
     return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
+      document.removeEventListener("mousedown", onMouseDown);
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("blur", onDismiss);
+      window.removeEventListener("resize", onDismiss);
     };
-  }, [mentionQuery?.query, project?.id, project?.workspace_path]);
+  }, [tabContextMenu]);
 
-  // Keep highlighted @file mention item scrolled into view
+  // Focus inline rename input when editing a tab title
   useEffect(() => {
-    if (!mentionQuery || mentionResults.length === 0) return;
-    mentionItemRefs.current[mentionIndex]?.scrollIntoView({
-      block: "nearest",
-    });
-  }, [mentionIndex, mentionResults.length, mentionQuery]);
-
-  // Close image lightbox on Escape
-  useEffect(() => {
-    if (!lightboxImage) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setLightboxImage(null);
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [lightboxImage]);
-
-  const attachBrowserFiles = useCallback(
-    async (fileList: File[]) => {
-      if (fileList.length === 0) return;
-      const added: PendingAttachmentItem[] = [];
-      let skippedTooLarge = false;
-      let hitLimit = false;
-      let remaining = MAX_ATTACHMENTS_PER_MSG - pendingAttachments.length;
-
-      for (const file of fileList) {
-        if (remaining <= 0) {
-          hitLimit = true;
-          break;
-        }
-        const isImage =
-          file.type.startsWith("image/") ||
-          /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(file.name);
-        if (isImage) {
-          if (file.size > MAX_IMAGE_BYTES) {
-            skippedTooLarge = true;
-            continue;
-          }
-          try {
-            const dataUrl = await readFileAsDataUrl(file);
-            const comma = dataUrl.indexOf(",");
-            if (comma === -1) continue;
-            const base64 = dataUrl.slice(comma + 1);
-            const mime = file.type || "image/png";
-            const ext = mime.split("/")[1]?.replace(/[^a-z0-9]/gi, "") || "png";
-            const name = file.name || `screenshot-${Date.now()}.${ext}`;
-            added.push({
-              id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-              attachment: {
-                kind: "image",
-                name,
-                mime_type: mime,
-                data_base64: base64,
-              },
-              previewUrl: dataUrl,
-            });
-            remaining -= 1;
-          } catch {
-            // ignore unreadable image
-          }
-        } else {
-          if (file.size > MAX_TEXT_FILE_BYTES) {
-            skippedTooLarge = true;
-            continue;
-          }
-          try {
-            const content = await file.text();
-            if (content.includes("\0")) {
-              skippedTooLarge = true;
-              continue;
-            }
-            const name = file.name || "attachment.txt";
-            added.push({
-              id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-              attachment: {
-                kind: "file",
-                name,
-                relative_path: name,
-                content,
-              },
-            });
-            remaining -= 1;
-          } catch {
-            // ignore unreadable file
-          }
-        }
-      }
-
-      if (added.length > 0) {
-        setPendingAttachments((prev) =>
-          [...prev, ...added].slice(0, MAX_ATTACHMENTS_PER_MSG),
-        );
-      }
-      if (hitLimit) {
-        setErrorBanner(t.attachMaxCount);
-      } else if (skippedTooLarge) {
-        setErrorBanner(t.attachTooLarge);
-      }
-    },
-    [pendingAttachments.length, t.attachMaxCount, t.attachTooLarge],
-  );
-
-  const applyMentionSuggestion = useCallback(
-    (entry: WorkspaceFileEntry) => {
-      if (!mentionQuery) return;
-      const before = draft.slice(0, mentionQuery.start);
-      const after = draft.slice(mentionQuery.end);
-      const inserted = `@${entry.relative_path} `;
-      const nextText = `${before}${inserted}${after}`;
-      const nextCursor = before.length + inserted.length;
-      setDraft(nextText);
-      setMentionQuery(null);
-      setMentionResults([]);
-      setPendingAttachments((prev) => {
-        if (
-          prev.some(
-            (p) =>
-              p.attachment.kind === "file" &&
-              p.attachment.relative_path === entry.relative_path,
-          )
-        ) {
-          return prev;
-        }
-        if (prev.length >= MAX_ATTACHMENTS_PER_MSG) {
-          setErrorBanner(t.attachMaxCount);
-          return prev;
-        }
-        return [
-          ...prev,
-          {
-            id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-            attachment: {
-              kind: "file",
-              name: entry.name,
-              relative_path: entry.relative_path,
-            },
-          },
-        ];
-      });
-      requestAnimationFrame(() => {
-        const el = textareaRef.current;
-        if (el) {
-          el.focus();
-          el.setSelectionRange(nextCursor, nextCursor);
-        }
-      });
-    },
-    [draft, mentionQuery, setDraft, t.attachMaxCount],
-  );
-
-  const handleComposerPaste = useCallback(
-    (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
-      const items = Array.from(e.clipboardData?.items ?? []);
-      const files: File[] = [];
-      for (const item of items) {
-        if (item.kind === "file") {
-          const f = item.getAsFile();
-          if (f) files.push(f);
-        }
-      }
-      if (files.length === 0 && e.clipboardData?.files?.length) {
-        files.push(...Array.from(e.clipboardData.files));
-      }
-      if (files.length > 0) {
-        e.preventDefault();
-        void attachBrowserFiles(files);
-      }
-    },
-    [attachBrowserFiles],
-  );
-
-  const handleChatDragEnter = useCallback(
-    (e: React.DragEvent<HTMLDivElement>) => {
-      if (!e.dataTransfer?.types?.includes("Files")) return;
-      e.preventDefault();
-      dragDepthRef.current += 1;
-      setDragOverChat(true);
-    },
-    [],
-  );
-
-  const handleChatDragOver = useCallback(
-    (e: React.DragEvent<HTMLDivElement>) => {
-      if (!e.dataTransfer?.types?.includes("Files")) return;
-      e.preventDefault();
-      e.dataTransfer.dropEffect = "copy";
-    },
-    [],
-  );
-
-  const handleChatDragLeave = useCallback(
-    (e: React.DragEvent<HTMLDivElement>) => {
-      if (!e.dataTransfer?.types?.includes("Files")) return;
-      e.preventDefault();
-      dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
-      if (dragDepthRef.current === 0) {
-        setDragOverChat(false);
-      }
-    },
-    [],
-  );
-
-  const handleChatDrop = useCallback(
-    (e: React.DragEvent<HTMLDivElement>) => {
-      e.preventDefault();
-      dragDepthRef.current = 0;
-      setDragOverChat(false);
-      const files = Array.from(e.dataTransfer?.files ?? []);
-      if (files.length > 0) {
-        void attachBrowserFiles(files);
-      }
-    },
-    [attachBrowserFiles],
-  );
-
-  const sendPrompt = useCallback(
-    async (textOverride?: string, forceQueue?: boolean) => {
-      if (!project) return;
-      const targetProjectId = project.id;
-      const text = (textOverride ?? draft).trim();
-      const attachmentsToSend: PromptAttachment[] = textOverride
-        ? []
-        : pendingAttachments.map((item) => item.attachment);
-      const prevPending = pendingAttachments;
-      if (!text && attachmentsToSend.length === 0) return;
-
-      // Record in prompt history
-      if (text) {
-        setPromptHistory((prev) =>
-          prev[prev.length - 1] === text ? prev : [...prev.slice(-30), text],
-        );
-      }
-      setHistoryIdx(-1);
-
-      if (!textOverride) {
-        setDraft("");
-        setPendingAttachments([]);
-        setMentionQuery(null);
-      }
-      setErrorBanner(null);
-      setAutoScrollLocked(true);
-
-      const isStarting = session?.status === "starting";
-      const isWorking =
-        session?.status === "working" ||
-        session?.status === "awaiting_permission";
-
-      if (
-        isStarting ||
-        sendingRef.current ||
-        (isWorking && (forceQueue || !session?.steering_supported))
-      ) {
-        setQueuedPrompts((prev) => [
-          ...prev,
-          { text, attachments: attachmentsToSend },
-        ]);
-        return;
-      }
-
-      sendingRef.current = true;
-      try {
-        let activeConfigOptions = session?.config_options ?? [];
-        // Auto-start session seamlessly if stopped (auto-resume cached session if present)
-        if (!session || session.status === "stopped" || session.status === "error") {
-          setActionBusy(true);
-          try {
-            const preferredResume =
-              session?.is_cached_preview && session.last_session_id
-                ? session.last_session_id
-                : null;
-            let started: AgentSessionSnapshot;
-            if (preferredResume) {
-              try {
-                started = await api.agentStartSession(
-                  targetProjectId,
-                  preferredResume,
-                );
-              } catch {
-                started = await api.agentStartSession(targetProjectId, null);
-              }
-            } else {
-              started = await api.agentStartSession(targetProjectId, null);
-            }
-            onSnapshotUpdate(started);
-            const configured = await applyPendingConfigOverrides(
-              targetProjectId,
-              started,
-            );
-            activeConfigOptions = configured.config_options;
-          } catch (err) {
-            if (activeProjectIdRef.current === targetProjectId) {
-              setErrorBanner(String(err));
-              if (!textOverride) {
-                setDraft(text);
-                setPendingAttachments(prevPending);
-              }
-            }
-            return;
-          } finally {
-            if (activeProjectIdRef.current === targetProjectId) {
-              setActionBusy(false);
-            }
-          }
-        }
-
-        // Intercept direct config slash commands (e.g. /model <x>, /effort <x>, /mode <x>)
-        if (attachmentsToSend.length === 0) {
-          const directCfg = tryParseDirectConfigSlash(text, activeConfigOptions);
-          if (directCfg) {
-            const snap = await api.agentSetConfigOption(
-              targetProjectId,
-              directCfg.configId,
-              directCfg.value,
-            );
-            onSnapshotUpdate(snap);
-            return;
-          }
-        }
-
-        const snap = await api.agentSendPrompt(
-          targetProjectId,
-          text,
-          attachmentsToSend,
-        );
-        onSnapshotUpdate(snap);
-      } catch (err) {
-        if (activeProjectIdRef.current === targetProjectId) {
-          setErrorBanner(String(err));
-        }
-      } finally {
-        sendingRef.current = false;
-      }
-    },
-    [
-      project,
-      draft,
-      pendingAttachments,
-      session,
-      onSnapshotUpdate,
-      setDraft,
-      applyPendingConfigOverrides,
-    ],
-  );
-
-  const handleCancelTurn = async () => {
-    if (!project) return;
-    try {
-      const snap = await api.agentCancelTurn(project.id);
-      onSnapshotUpdate(snap);
-    } catch (err) {
-      setErrorBanner(String(err));
+    if (renamingTabId) {
+      window.setTimeout(() => {
+        renameInputRef.current?.focus();
+        renameInputRef.current?.select();
+      }, 10);
     }
-  };
+  }, [renamingTabId]);
 
-  const handlePermissionDecision = async (
-    perm: PendingPermission,
-    optionId: string | null,
-  ) => {
-    if (!project) return;
-    try {
-      const snap = await api.agentRespondPermission(
-        project.id,
-        perm.request_id,
-        optionId,
-      );
-      onSnapshotUpdate(snap);
-    } catch (err) {
-      setErrorBanner(String(err));
-    }
-  };
+  const startRenameTab = useCallback((tab: WorkspaceTab) => {
+    setTabContextMenu(null);
+    setRenamingTabId(tab.id);
+    setRenameDraft(tab.title);
+  }, []);
 
-  const applySlashSuggestion = (
-    item: SlashSuggestion,
-    mode: "complete" | "execute",
-  ) => {
-    setSlashDismissed(false);
-    if (mode === "execute" && item.immediateAction) {
-      if (item.immediateAction.type === "set_config") {
-        setDraft("");
-        void handleConfigChange(
-          item.immediateAction.configId,
-          item.immediateAction.value,
-        );
-        textareaRef.current?.focus();
-        return;
-      }
-      if (item.immediateAction.type === "send_prompt") {
-        setDraft("");
-        void sendPrompt(item.immediateAction.text);
-        textareaRef.current?.focus();
-        return;
-      }
-    }
-    setDraft(item.applyText);
-    textareaRef.current?.focus();
-  };
-
-  const handleComposerKeyDown = (
-    e: React.KeyboardEvent<HTMLTextAreaElement>,
-  ) => {
-    if (slashSuggestions.length > 0) {
-      if (e.key === "ArrowDown") {
-        e.preventDefault();
-        setSlashIndex((i) => (i + 1) % slashSuggestions.length);
-        return;
-      }
-      if (e.key === "ArrowUp") {
-        e.preventDefault();
-        setSlashIndex(
-          (i) => (i - 1 + slashSuggestions.length) % slashSuggestions.length,
-        );
-        return;
-      }
-      if (e.key === "Tab") {
-        e.preventDefault();
-        const picked = slashSuggestions[slashIndex];
-        if (picked) {
-          applySlashSuggestion(picked, "complete");
-        }
-        return;
-      }
-      if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-        e.preventDefault();
-        const picked = slashSuggestions[slashIndex];
-        if (picked) {
-          applySlashSuggestion(picked, "execute");
-        }
-        return;
-      }
-      if (e.key === "Escape") {
-        e.preventDefault();
-        setSlashDismissed(true);
-        return;
-      }
-    }
-
-    if (mentionQuery !== null && mentionResults.length > 0) {
-      if (e.key === "ArrowDown") {
-        e.preventDefault();
-        setMentionIndex((i) => (i + 1) % mentionResults.length);
-        return;
-      }
-      if (e.key === "ArrowUp") {
-        e.preventDefault();
-        setMentionIndex(
-          (i) => (i - 1 + mentionResults.length) % mentionResults.length,
-        );
-        return;
-      }
-      if (
-        e.key === "Tab" ||
-        (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing)
-      ) {
-        e.preventDefault();
-        const picked = mentionResults[mentionIndex];
-        if (picked) {
-          applyMentionSuggestion(picked);
-        }
-        return;
-      }
-      if (e.key === "Escape") {
-        e.preventDefault();
-        setMentionQuery(null);
-        return;
-      }
-    } else if (mentionQuery !== null && e.key === "Escape") {
-      e.preventDefault();
-      setMentionQuery(null);
+  const commitRename = useCallback(() => {
+    if (!project || !renamingTabId) {
+      setRenamingTabId(null);
       return;
     }
-
-    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-      e.preventDefault();
-      sendPrompt();
-      return;
+    const trimmed = renameDraft.trim();
+    if (trimmed) {
+      updateProjectTabs(project.id, (cur) => ({
+        ...cur,
+        tabs: cur.tabs.map((tb) =>
+          tb.id === renamingTabId ? { ...tb, title: trimmed } : tb,
+        ),
+      }));
     }
+    setRenamingTabId(null);
+  }, [project, renamingTabId, renameDraft, updateProjectTabs]);
 
-    // Prompt history with ArrowUp / ArrowDown when input is single-line or empty
-    if (
-      e.key === "ArrowUp" &&
-      promptHistory.length > 0 &&
-      (draft === "" || !draft.includes("\n"))
-    ) {
-      const el = textareaRef.current;
-      if (el && el.selectionStart === 0) {
-        e.preventDefault();
-        const nextIdx =
-          historyIdx === -1
-            ? promptHistory.length - 1
-            : Math.max(0, historyIdx - 1);
-        setHistoryIdx(nextIdx);
-        setDraft(promptHistory[nextIdx]);
-      }
-    } else if (e.key === "ArrowDown" && historyIdx !== -1) {
-      const el = textareaRef.current;
-      if (el && el.selectionStart === draft.length) {
-        e.preventDefault();
-        if (historyIdx + 1 >= promptHistory.length) {
-          setHistoryIdx(-1);
-          setDraft("");
-        } else {
-          const nextIdx = historyIdx + 1;
-          setHistoryIdx(nextIdx);
-          setDraft(promptHistory[nextIdx]);
-        }
-      }
-    }
-  };
-
-  const handleAskFromReview = (promptText: string) => {
-    setDraft((prev) => (prev ? `${prev}\n\n${promptText}` : promptText));
-    if (layoutMode === "review") {
-      setLayoutMode("split");
-    }
-    setTimeout(() => textareaRef.current?.focus(), 40);
-  };
-
-  // Peer collaboration actions
-  const handleTogglePeerPolicy = async (
-    field: "allow_observe" | "allow_message",
-  ) => {
-    if (!project || !session) return;
-    const targetProjectId = project.id;
-    const next = {
-      ...session.peer_policy,
-      [field]: !session.peer_policy[field],
-    };
-    try {
-      const snap = await api.agentSetPeerPolicy(targetProjectId, next);
-      onSnapshotUpdate(snap);
-    } catch (err) {
-      if (activeProjectIdRef.current === targetProjectId) {
-        setErrorBanner(String(err));
-      }
-    }
-  };
-
-  const handleObservePeer = async (targetId: string) => {
-    if (!project) return;
-    const sourceProjectId = project.id;
-    setPeerObserveLoading(targetId);
-    setErrorBanner(null);
-    try {
-      const obs = await api.agentObservePeerProject(
-        sourceProjectId,
-        targetId,
-        8,
-        true,
-      );
-      if (activeProjectIdRef.current === sourceProjectId) {
-        setPeerObservation(obs);
-      }
-    } catch (err) {
-      if (activeProjectIdRef.current === sourceProjectId) {
-        setErrorBanner(String(err));
-      }
-    } finally {
-      if (activeProjectIdRef.current === sourceProjectId) {
-        setPeerObserveLoading(null);
-      }
-    }
-  };
-
-  const handleInjectObservation = (obs: PeerObservationPayload) => {
-    const turns = obs.agent.recent_turns
-      .slice(-4)
-      .map((turn) => `- **${turn.role}**: ${turn.text.slice(0, 320)}`)
-      .join("\n");
-    const repos = (obs.git ?? [])
-      .map(
-        (g) =>
-          `- \`${g.name}\` (\`${g.branch}\`, changed: ${g.changed_files.slice(0, 6).join(", ") || "none"})`,
-      )
-      .join("\n");
-    const block = [
-      `[Context observed from peer project "${obs.project.name}" (${obs.project.id})]`,
-      `Status: ${obs.agent.status}`,
-      repos ? `Repositories:\n${repos}` : "",
-      turns ? `Recent agent activity:\n${turns}` : "",
-    ]
-      .filter(Boolean)
-      .join("\n");
-    setDraft((prev) => (prev ? `${prev}\n\n${block}` : `${block}\n\n`));
-    textareaRef.current?.focus();
-  };
-
-  const handleSendPeerMessage = async () => {
-    if (!project || !peerTargetId || !peerMsgText.trim()) return;
-    const sourceProjectId = project.id;
-    setPeerBusy(true);
-    setErrorBanner(null);
-    try {
-      const parts: string[] = [];
-      if (peerMode === "delegate") {
-        parts.push(
-          `[DELEGATED TASK from "${project.name}"]\n${peerMsgText.trim()}\n\nPlease execute or analyze this task in your workspace and summarize your findings/result concisely.`,
-        );
-      } else if (peerMode === "review") {
-        parts.push(
-          `[CROSS-PROJECT DIFF REVIEW from "${project.name}"]\n${peerMsgText.trim()}`,
-        );
-      } else {
-        parts.push(peerMsgText.trim());
-      }
-
-      if (peerIncludeContext && session && session.timeline.length > 0) {
-        const recent = session.timeline
-          .filter((it) => it.kind === "user" || it.kind === "assistant")
-          .slice(-4)
-          .map((it) => {
-            if (it.kind === "user") {
-              return `- User: ${it.text.slice(0, 260)}`;
-            }
-            if (it.kind === "assistant") {
-              return `- Assistant: ${it.text.slice(0, 320)}`;
-            }
-            return "";
-          })
-          .filter(Boolean)
-          .join("\n");
-        if (recent) {
-          parts.push(`\n<recent_context project="${project.name}">\n${recent}\n</recent_context>`);
-        }
-      }
-
-      await api.agentRelayPeerMessage(
-        sourceProjectId,
-        peerTargetId,
-        parts.join("\n"),
-        peerDeliverToAgent,
-        peerWaitReply,
-      );
-      if (activeProjectIdRef.current === sourceProjectId) {
-        setPeerMsgText("");
-        setPeerIncludeContext(false);
-      }
-    } catch (err) {
-      if (activeProjectIdRef.current === sourceProjectId) {
-        setErrorBanner(String(err));
-      }
-    } finally {
-      if (activeProjectIdRef.current === sourceProjectId) {
-        setPeerBusy(false);
-      }
-    }
-  };
-
-  const handleSendDiffToPeer = useCallback(
-    (diffPayload: string) => {
-      setPeerDrawerOpen(true);
-      setPeerMode("review");
-      setPeerDeliverToAgent(true);
-      setPeerWaitReply(true);
-      setPeerMsgText(diffPayload);
-      if (!peerTargetId && otherProjects.length > 0) {
-        setPeerTargetId(otherProjects[0].id);
-      }
-      setTimeout(() => peerTextareaRef.current?.focus(), 60);
+  const handleTabLayoutChange = useCallback(
+    (projectId: string, tabId: string, mode: WorkspaceLayoutMode) => {
+      updateProjectTabs(projectId, (cur) => ({
+        ...cur,
+        tabs: cur.tabs.map((tb) =>
+          tb.id === tabId ? { ...tb, layoutMode: mode } : tb,
+        ),
+      }));
     },
-    [otherProjects, peerTargetId],
+    [updateProjectTabs],
   );
 
-  const handleMarkInboxRead = async () => {
-    if (!project) return;
-    const targetProjectId = project.id;
-    try {
-      const snap = await api.agentMarkPeerInboxRead(targetProjectId);
-      onSnapshotUpdate(snap);
-    } catch (err) {
-      if (activeProjectIdRef.current === targetProjectId) {
-        setErrorBanner(String(err));
-      }
-    }
-  };
+  const handleTabTerminalOpenChange = useCallback(
+    (projectId: string, tabId: string, open: boolean) => {
+      updateProjectTabs(projectId, (cur) => ({
+        ...cur,
+        tabs: cur.tabs.map((tb) =>
+          tb.id === tabId ? { ...tb, terminalOpen: open } : tb,
+        ),
+      }));
+    },
+    [updateProjectTabs],
+  );
 
-  if (!project) {
+  const handleSelectSearchHitOtherProject = useCallback(
+    (targetProjectId: string, sessionId: string) => {
+      setPendingCrossProjectResume({ projectId: targetProjectId, sessionId });
+      onSelectProject(targetProjectId);
+    },
+    [onSelectProject],
+  );
+
+  if (!project || !currentTabsState) {
     return (
       <div className="flex h-full flex-col items-center justify-center p-10 text-center">
         <Terminal className="mb-3 h-10 w-10 text-slate-500" />
@@ -1813,1267 +522,381 @@ export const WorkspaceView: React.FC<Props> = ({
     );
   }
 
-  const runStatus: AgentRunStatus = session?.status ?? "stopped";
-  const isLive =
-    runStatus === "idle" ||
-    runStatus === "working" ||
-    runStatus === "awaiting_permission";
-  const isBusyTurn =
-    runStatus === "working" || runStatus === "awaiting_permission";
+  const projectBadgeStatus: AgentRunStatus =
+    aggregatedProjectBadges[project.id]?.status ?? "stopped";
 
-  const unreadPeerCount =
-    session?.peer_inbox.filter((m) => !m.read).length ?? 0;
-  const activePeerCount = otherProjects.filter((p) => {
-    const b = badgesByProject[p.id];
-    return b && b.status !== "stopped";
-  }).length;
-
-  const usagePct =
-    session?.usage && session.usage.size > 0
-      ? Math.min(100, Math.round((session.usage.used / session.usage.size) * 100))
-      : null;
-
-  const starterPrompts = [
-    t.wsStarterReviewDiff,
-    t.wsStarterArchitectureHtml,
-    t.wsStarterExplainRepo,
-  ];
+  const closeConfirmSession = closeConfirm
+    ? sessionsByProject[closeConfirm.sessionKey] ?? null
+    : null;
+  const closeConfirmBadge = closeConfirm
+    ? badgesByProject[closeConfirm.sessionKey] ?? null
+    : null;
+  const closeConfirmStatus: AgentRunStatus =
+    closeConfirmSession?.status ?? closeConfirmBadge?.status ?? "stopped";
+  const closeConfirmIsBusy =
+    closeConfirmStatus === "working" ||
+    closeConfirmStatus === "awaiting_permission" ||
+    closeConfirmStatus === "starting";
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-slate-950 text-slate-100">
-      {/* Workspace Top Bar */}
-      <header className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-900 px-4 py-2.5">
-        <div className="flex flex-wrap items-center gap-2.5">
-          {/* Project Switcher */}
-          <div className="flex items-center gap-2">
-            <span
-              className={`h-2.5 w-2.5 rounded-full ${statusDotClass(runStatus)}`}
-            />
-            <select
-              value={project.id}
-              onChange={(e) => onSelectProject(e.target.value)}
-              className="max-w-[230px] rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs font-semibold text-slate-100 focus:border-indigo-500 focus:outline-none"
-            >
-              {snapshot.projects.map((p) => {
-                const b = badgesByProject[p.id];
-                const marker =
-                  b?.pending_permission_count
-                    ? " [!]"
-                    : b?.status === "working"
-                      ? " ●"
-                      : b?.status === "idle"
-                        ? " ○"
-                        : "";
-                return (
-                  <option key={p.id} value={p.id}>
-                    {p.name}
-                    {marker}
-                  </option>
-                );
-              })}
-            </select>
-          </div>
-
-          {/* Live Status Pill */}
-          <div className="inline-flex items-center gap-1.5 rounded-full border border-slate-700 bg-slate-950 px-2.5 py-0.5 text-[11px] font-medium text-slate-200">
-            <span>{statusLabel(runStatus, t)}</span>
-            {runStatus === "working" && session?.turn_started_at_ms && (
-              <ElapsedTimer startedAtMs={session.turn_started_at_ms} />
-            )}
-            {session?.active_tool_title && runStatus === "working" && (
-              <span className="max-w-[180px] truncate text-slate-400">
-                · {session.active_tool_title}
-              </span>
-            )}
-          </div>
-
-          {/* Session Start / Stop / Resume */}
-          <div className="relative flex items-center gap-1.5">
-            {!isLive ? (
-              <>
-                {session?.last_session_id || remoteSessions[0]?.session_id ? (
-                  <>
-                    <button
-                      type="button"
-                      disabled={
-                        actionBusy ||
-                        runStatus === "starting" ||
-                        !project.workspace_path ||
-                        copilotStatus?.found === false
-                      }
-                      onClick={() =>
-                        handleStartSession(
-                          session?.last_session_id ??
-                            remoteSessions[0]?.session_id ??
-                            null,
-                        )
-                      }
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1 text-xs font-medium text-white shadow-xs transition hover:bg-indigo-500 disabled:opacity-50"
-                    >
-                      {actionBusy || runStatus === "starting" ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : (
-                        <Play className="h-3.5 w-3.5" />
-                      )}
-                      {t.wsResumeLastSession}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={
-                        actionBusy ||
-                        runStatus === "starting" ||
-                        !project.workspace_path ||
-                        copilotStatus?.found === false
-                      }
-                      onClick={() => handleStartSession(null)}
-                      title={t.wsNewSession}
-                      className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1 text-xs text-slate-200 hover:bg-slate-700 disabled:opacity-50"
-                    >
-                      <Plus className="h-3.5 w-3.5" />
-                      {t.wsNewSession}
-                    </button>
-                  </>
-                ) : (
-                  <button
-                    type="button"
-                    disabled={
-                      actionBusy ||
-                      runStatus === "starting" ||
-                      !project.workspace_path ||
-                      copilotStatus?.found === false
-                    }
-                    onClick={() => handleStartSession(null)}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1 text-xs font-medium text-white shadow-xs transition hover:bg-indigo-500 disabled:opacity-50"
-                  >
-                    {actionBusy || runStatus === "starting" ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <Play className="h-3.5 w-3.5" />
-                    )}
-                    {t.wsStartSession}
-                  </button>
-                )}
-                <button
-                  type="button"
-                  disabled={
-                    !project.workspace_path || copilotStatus?.found === false
-                  }
-                  onClick={handleOpenSessionHistory}
-                  title={t.wsResumeSession}
-                  className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1 text-xs text-slate-200 hover:bg-slate-700 disabled:opacity-50"
-                >
-                  <History className="h-3.5 w-3.5" />
-                  {t.wsSessions}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setHistorySearchOpen(true)}
-                  title={`${t.searchHistoryBtn} (⌘⇧F / Ctrl+Shift+F)`}
-                  className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2 py-1 text-xs text-slate-200 hover:bg-slate-700"
-                >
-                  <Search className="h-3.5 w-3.5 text-indigo-400" />
-                  <span className="hidden lg:inline">{t.searchHistoryBtn}</span>
-                </button>
-              </>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  onClick={handleOpenSessionHistory}
-                  title={t.wsResumeSession}
-                  className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1 text-xs text-slate-200 hover:bg-slate-700"
-                >
-                  <History className="h-3.5 w-3.5" />
-                  {t.wsSessions}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setHistorySearchOpen(true)}
-                  title={`${t.searchHistoryBtn} (⌘⇧F / Ctrl+Shift+F)`}
-                  className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2 py-1 text-xs text-slate-200 hover:bg-slate-700"
-                >
-                  <Search className="h-3.5 w-3.5 text-indigo-400" />
-                  <span className="hidden lg:inline">{t.searchHistoryBtn}</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={actionBusy}
-                  onClick={handleStopSession}
-                  className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-950/60 px-2.5 py-1 text-xs font-medium text-rose-300 hover:bg-rose-900/60"
-                >
-                  <Square className="h-3 w-3" />
-                  {t.wsStopSession}
-                </button>
-              </>
-            )}
-
-            {/* Past ACP Sessions Popover */}
-            {historyOpen && (
-              <div className="absolute top-full left-0 z-30 mt-1.5 w-80 rounded-xl border border-slate-700 bg-slate-900 p-2 shadow-xl">
-                <div className="mb-1.5 flex items-center justify-between px-1.5">
-                  <span className="text-[11px] font-semibold text-slate-200">
-                    {t.wsResumeSession}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setHistoryOpen(false)}
-                    className="text-slate-400 hover:text-slate-200"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-                {loadingRemoteSessions ? (
-                  <div className="py-4 text-center text-xs text-slate-400">
-                    {t.loading}
-                  </div>
-                ) : remoteSessions.length === 0 ? (
-                  <div className="py-4 text-center text-xs text-slate-400">
-                    {t.wsNoPastSessions}
-                  </div>
-                ) : (
-                  <div className="max-h-60 space-y-1 overflow-y-auto">
-                    {remoteSessions.map((rs) => (
-                      <button
-                        key={rs.session_id}
-                        type="button"
-                        onClick={() => handleStartSession(rs.session_id)}
-                        className="w-full rounded-lg border border-slate-800 bg-slate-950/70 px-2.5 py-2 text-left text-xs hover:border-indigo-500/40 hover:bg-slate-800"
-                      >
-                        <div className="truncate font-medium text-slate-100">
-                          {rs.title || rs.session_id}
-                        </div>
-                        <div className="mt-0.5 flex items-center justify-between font-mono text-[10px] text-slate-400">
-                          <span>{rs.session_id.slice(0, 12)}</span>
-                          <span>{rs.updated_at.slice(0, 16)}</span>
-                        </div>
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
+      {/* Project Switcher + Multi-Tab Bar */}
+      <div className="flex items-center gap-2 border-b border-slate-800 bg-slate-950 px-3 py-1.5">
+        {/* Project Switcher */}
+        <div className="flex shrink-0 items-center gap-2 border-r border-slate-800 pr-2.5">
+          <span
+            className={`h-2.5 w-2.5 shrink-0 rounded-full ${statusDotClass(projectBadgeStatus)}`}
+          />
+          <select
+            value={project.id}
+            onChange={(e) => onSelectProject(e.target.value)}
+            className="max-w-[200px] rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs font-semibold text-slate-100 focus:border-indigo-500 focus:outline-none"
+          >
+            {snapshot.projects.map((p) => {
+              const b = aggregatedProjectBadges[p.id];
+              const marker = b?.pending_permission_count
+                ? " [!]"
+                : b?.status === "working"
+                  ? " ●"
+                  : b?.status === "idle"
+                    ? " ○"
+                    : "";
+              return (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                  {marker}
+                </option>
+              );
+            })}
+          </select>
         </div>
 
-        {/* Right Controls: Layout Switcher, Peer Drawer, Project Config */}
-        <div className="flex items-center gap-2">
-          <div className="flex rounded-lg border border-slate-700 bg-slate-950 p-0.5 text-xs">
-            {(
-              [
-                ["chat", t.wsLayoutChat, MessageSquare],
-                ["split", t.wsLayoutSplit, Columns2],
-                ["review", t.wsLayoutReview, FileDiff],
-              ] as Array<[LayoutMode, string, React.FC<{ className?: string }>]>
-            ).map(([m, label, Icon]) => (
-              <button
-                key={m}
-                type="button"
-                onClick={() => setLayoutMode(m)}
-                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition ${
-                  layoutMode === m
-                    ? "bg-indigo-600 text-white"
-                    : "text-slate-300 hover:text-slate-100"
+        {/* Scrollable Project Tabs */}
+        <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
+          {currentTabsState.tabs.map((tab) => {
+            const sessionKey = sessionKeyForTab(project.id, tab.id);
+            const isActive = tab.id === currentTabsState.activeTabId;
+            const tabSession = sessionsByProject[sessionKey];
+            const tabBadge = badgesByProject[sessionKey];
+            const tabStatus: AgentRunStatus =
+              tabSession?.status ?? tabBadge?.status ?? "stopped";
+            const pendingPerms =
+              tabSession?.pending_permissions.length ??
+              tabBadge?.pending_permission_count ??
+              0;
+            const isRenaming = renamingTabId === tab.id;
+
+            return (
+              <div
+                key={tab.id}
+                role="tab"
+                aria-selected={isActive}
+                onClick={() => {
+                  if (!isActive) {
+                    updateProjectTabs(project.id, (cur) => ({
+                      ...cur,
+                      activeTabId: tab.id,
+                    }));
+                  }
+                }}
+                onDoubleClick={() => startRenameTab(tab)}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  const menuW = 190;
+                  const menuH = 128;
+                  const x = Math.min(
+                    e.clientX,
+                    Math.max(8, window.innerWidth - menuW - 8),
+                  );
+                  const y = Math.min(
+                    e.clientY,
+                    Math.max(8, window.innerHeight - menuH - 8),
+                  );
+                  setTabContextMenu({ tab, x, y });
+                }}
+                title={t.wsRenameTabHint}
+                className={`group flex max-w-[220px] shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs transition ${
+                  isActive
+                    ? "border-indigo-500/60 bg-slate-900 font-medium text-slate-100 shadow-sm"
+                    : "border-transparent bg-slate-900/40 text-slate-400 hover:border-slate-800 hover:bg-slate-900/80 hover:text-slate-200"
                 }`}
               >
-                <Icon className="h-3.5 w-3.5" />
-                {label}
-                {m === "review" &&
-                  reviewChangedCount !== null &&
-                  reviewChangedCount > 0 && (
-                    <span
-                      className={`rounded-full px-1.5 py-0.2 font-mono text-[10px] font-semibold ${
-                        layoutMode === m
-                          ? "bg-white/20 text-white"
-                          : "bg-amber-950/70 text-amber-300 border border-amber-500/35"
-                      }`}
-                    >
-                      {reviewChangedCount}
-                    </span>
-                  )}
-              </button>
-            ))}
-          </div>
+                <span
+                  className={`h-2 w-2 shrink-0 rounded-full ${statusDotClass(tabStatus)}`}
+                />
 
-          {/* Workspace OS Quick Actions */}
-          {project.workspace_path && (
-            <div className="flex items-center gap-1.5">
-              <OpenInMenu
-                path={project.workspace_path}
-                t={t}
-                compact
-                onError={(e) => setErrorBanner(e)}
-                onCopied={() => {
-                  setPathCopied(true);
-                  window.setTimeout(() => setPathCopied(false), 1500);
-                }}
-              />
-              <div className="hidden xl:flex items-center rounded-lg border border-slate-700 bg-slate-950 p-0.5">
+                {isRenaming ? (
+                  <input
+                    ref={renameInputRef}
+                    type="text"
+                    value={renameDraft}
+                    onChange={(e) => setRenameDraft(e.target.value)}
+                    onBlur={commitRename}
+                    onClick={(e) => e.stopPropagation()}
+                    onCompositionStart={() => {
+                      renameImeComposingRef.current = true;
+                    }}
+                    onCompositionEnd={() => {
+                      renameImeComposingRef.current = false;
+                      renameLastCompEndRef.current = performance.now();
+                    }}
+                    onKeyDown={(e) => {
+                      e.stopPropagation();
+                      const isIme =
+                        e.nativeEvent.isComposing ||
+                        renameImeComposingRef.current ||
+                        e.keyCode === 229 ||
+                        e.nativeEvent.keyCode === 229 ||
+                        (e.key === "Enter" &&
+                          performance.now() - renameLastCompEndRef.current <
+                            100);
+                      if (isIme) return;
+                      if (e.key === "Enter") {
+                        commitRename();
+                      } else if (e.key === "Escape") {
+                        setRenamingTabId(null);
+                      }
+                    }}
+                    className="w-24 rounded border border-indigo-500 bg-slate-950 px-1 py-0 text-xs text-slate-100 focus:outline-none"
+                  />
+                ) : (
+                  <span className="truncate">{tab.title}</span>
+                )}
+
+                {pendingPerms > 0 && (
+                  <span className="rounded-full bg-amber-500/20 px-1.5 py-0 text-[10px] font-semibold text-amber-300">
+                    {pendingPerms}
+                  </span>
+                )}
+
+                {/* Subtle per-tab independent pane indicators */}
+                {!isRenaming && (
+                  <span className="flex shrink-0 items-center gap-0.5 text-slate-500">
+                    {tab.layoutMode !== "chat" && (
+                      <GitCompareArrows className="h-3 w-3 opacity-70" />
+                    )}
+                    {tab.terminalOpen && (
+                      <SquareTerminal className="h-3 w-3 text-emerald-400/80" />
+                    )}
+                  </span>
+                )}
+
                 <button
                   type="button"
-                  onClick={handleOpenFolder}
-                  title={t.quickOpenFolder}
-                  className="rounded-md p-1.5 text-slate-300 hover:bg-slate-800 hover:text-slate-100"
+                  title={t.wsCloseTabShortcut}
+                  aria-label={t.wsCloseTab}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleRequestCloseTab(tab);
+                  }}
+                  className={`ml-0.5 rounded p-0.5 transition ${
+                    isActive
+                      ? "text-slate-400 hover:bg-slate-800 hover:text-rose-300"
+                      : "text-slate-500 opacity-60 hover:bg-slate-800 hover:text-rose-300 group-hover:opacity-100"
+                  }`}
                 >
-                  <FolderOpen className="h-3.5 w-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={handleOpenTerminal}
-                  title={t.quickOpenTerminal}
-                  className="rounded-md p-1.5 text-slate-300 hover:bg-slate-800 hover:text-slate-100"
-                >
-                  <Terminal className="h-3.5 w-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={handleCopyWorkspacePath}
-                  title={t.quickCopyPath}
-                  className="rounded-md p-1.5 text-slate-300 hover:bg-slate-800 hover:text-slate-100"
-                >
-                  {pathCopied ? (
-                    <Check className="h-3.5 w-3.5 text-emerald-400" />
-                  ) : (
-                    <Copy className="h-3.5 w-3.5" />
-                  )}
+                  <X className="h-3 w-3" />
                 </button>
               </div>
-            </div>
-          )}
+            );
+          })}
 
+          {/* New Tab Button */}
           <button
             type="button"
-            onClick={() => setPeerDrawerOpen((o) => !o)}
-            className={`relative inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
-              peerDrawerOpen
-                ? "border-indigo-500/60 bg-indigo-950/70 text-indigo-300"
-                : "border-slate-700 bg-slate-800 text-slate-200 hover:bg-slate-700"
-            }`}
+            onClick={handleCreateTab}
+            title={t.wsNewTabShortcut}
+            className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-dashed border-slate-700/80 bg-slate-900/50 px-2 py-1 text-xs font-medium text-slate-300 transition hover:border-indigo-500/60 hover:bg-slate-900 hover:text-white"
           >
-            <Network className="h-3.5 w-3.5" />
-            {t.wsPeers}
-            {activePeerCount > 0 && (
-              <span className="rounded-full bg-emerald-950/80 px-1.5 py-0.2 font-mono text-[10px] text-emerald-300">
-                {activePeerCount}
-              </span>
-            )}
-            {unreadPeerCount > 0 && (
-              <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-amber-500 px-1 text-[10px] font-bold text-slate-950">
-                {unreadPeerCount}
-              </span>
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onOpenProjectConfig(project.id)}
-            title={t.wsProjectSettings}
-            className="rounded-lg border border-slate-700 bg-slate-800 p-1.5 text-slate-300 hover:bg-slate-700 hover:text-slate-100"
-          >
-            <Settings2 className="h-4 w-4" />
+            <Plus className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">{t.wsNewTab}</span>
           </button>
         </div>
-      </header>
+      </div>
 
-      {/* Error Banner */}
-      {(errorBanner || session?.last_error) && (
-        <div className="flex items-center justify-between gap-2 border-b border-rose-500/40 bg-rose-950/60 px-4 py-2 text-xs text-rose-200">
-          <div className="flex items-center gap-2">
-            <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400" />
-            <span>{errorBanner || session?.last_error}</span>
-          </div>
-          {errorBanner && (
-            <button
-              type="button"
-              onClick={() => setErrorBanner(null)}
-              className="text-rose-300 hover:text-rose-100"
+      {/* Mounted Tab Panes (inactive tabs stay mounted via display:none to preserve independent Review & Terminal state) */}
+      <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+        {currentTabsState.tabs.map((tab) => {
+          const sessionKey = sessionKeyForTab(project.id, tab.id);
+          const isActive = tab.id === currentTabsState.activeTabId;
+          const resetNonce = tabResetNonces[sessionKey] ?? 0;
+          const pendingResumeForThisTab =
+            isActive &&
+            pendingCrossProjectResume &&
+            pendingCrossProjectResume.projectId === project.id
+              ? pendingCrossProjectResume.sessionId
+              : null;
+
+          return (
+            <div
+              key={`${sessionKey}#${resetNonce}`}
+              className={isActive ? "flex min-h-0 flex-1 flex-col" : "hidden"}
             >
+              <WorkspaceTabPane
+                snapshot={snapshot}
+                project={project}
+                sessionKey={sessionKey}
+                isActive={isActive}
+                layoutMode={tab.layoutMode}
+                terminalOpen={tab.terminalOpen}
+                onLayoutModeChange={(mode) =>
+                  handleTabLayoutChange(project.id, tab.id, mode)
+                }
+                onTerminalOpenChange={(open) =>
+                  handleTabTerminalOpenChange(project.id, tab.id, open)
+                }
+                onSelectProject={onSelectProject}
+                onOpenProjectConfig={onOpenProjectConfig}
+                sessionsByProject={sessionsByProject}
+                badgesByProject={aggregatedProjectBadges}
+                onSnapshotUpdate={onSnapshotUpdate}
+                pendingResumeSessionId={pendingResumeForThisTab}
+                onConsumedPendingResume={() =>
+                  setPendingCrossProjectResume(null)
+                }
+                onSelectSearchHitOtherProject={
+                  handleSelectSearchHitOtherProject
+                }
+                prStatusEnabled={prStatusEnabled}
+                prReviewPollMinutes={prReviewPollMinutes}
+                copilotAccounts={copilotAccounts}
+                copilotAccountVersion={copilotAccountVersion}
+                copilotAccountSwitching={copilotAccountSwitching}
+                onSwitchGlobalAccount={onSwitchGlobalAccount}
+                onSetProjectAccount={onSetProjectAccount}
+                onRefreshCopilotAccounts={onRefreshCopilotAccounts}
+                onOpenCopilotLogin={onOpenCopilotLogin}
+                t={t}
+              />
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Tab Right-Click Context Menu */}
+      {tabContextMenu && (
+        <div
+          ref={tabContextMenuRef}
+          role="menu"
+          style={{ left: `${tabContextMenu.x}px`, top: `${tabContextMenu.y}px` }}
+          className="fixed z-50 w-48 overflow-hidden rounded-xl border border-slate-700 bg-slate-900 p-1 shadow-2xl"
+        >
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => startRenameTab(tabContextMenu.tab)}
+            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-slate-200 transition hover:bg-slate-800 hover:text-white"
+          >
+            <Pencil className="h-3.5 w-3.5 text-slate-400" />
+            <span>{t.wsRenameTab}</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setTabContextMenu(null);
+              handleCreateTab();
+            }}
+            className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-slate-200 transition hover:bg-slate-800 hover:text-white"
+          >
+            <span className="inline-flex items-center gap-2">
+              <Plus className="h-3.5 w-3.5 text-slate-400" />
+              <span>{t.wsNewTab}</span>
+            </span>
+            <span className="text-[10px] text-slate-500">⌘T</span>
+          </button>
+          <div className="my-1 border-t border-slate-800" />
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              const target = tabContextMenu.tab;
+              setTabContextMenu(null);
+              handleRequestCloseTab(target);
+            }}
+            className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-rose-300 transition hover:bg-rose-950/60 hover:text-rose-200"
+          >
+            <span className="inline-flex items-center gap-2">
               <X className="h-3.5 w-3.5" />
-            </button>
-          )}
+              <span>{t.wsCloseTab}</span>
+            </span>
+            <span className="text-[10px] text-rose-400/70">⌘W</span>
+          </button>
         </div>
       )}
 
-      {/* Main Content Split Area */}
-      <div
-        ref={splitContainerRef}
-        className={`flex min-h-0 flex-1 overflow-hidden ${
-          draggingSplit ? "select-none" : ""
-        }`}
-      >
-        {/* Left/Main: Agent Chat Pane */}
-        {layoutMode !== "review" && (
-          <div
-            onDragEnter={handleChatDragEnter}
-            onDragOver={handleChatDragOver}
-            onDragLeave={handleChatDragLeave}
-            onDrop={handleChatDrop}
-            style={
-              layoutMode === "split" ? { width: `${splitPct}%` } : undefined
-            }
-            className={`relative flex min-h-0 min-w-0 flex-col ${
-              layoutMode === "split" ? "shrink-0" : "flex-1"
-            }`}
-          >
-            {dragOverChat && (
-              <div className="pointer-events-none absolute inset-3 z-40 flex flex-col items-center justify-center gap-2 rounded-2xl border-2 border-dashed border-indigo-400 bg-indigo-950/85 backdrop-blur-sm">
-                <Paperclip className="h-7 w-7 text-indigo-300" />
-                <span className="text-sm font-medium text-indigo-100">
-                  {t.attachDropHint}
-                </span>
-              </div>
-            )}
-            {/* Cached Read-Only Preview Banner (before ACP resume) */}
-            {!isLive &&
-              session?.is_cached_preview &&
-              session.timeline.length > 0 && (
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-indigo-500/35 bg-indigo-950/50 px-4 py-2 text-xs">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5 font-semibold text-indigo-200">
-                      <History className="h-3.5 w-3.5 shrink-0 text-indigo-300" />
-                      <span>{t.wsCachedPreviewTitle}</span>
-                    </div>
-                    <p className="mt-0.5 text-[11px] text-slate-300">
-                      {t.wsCachedPreviewHint}
-                    </p>
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    {session.last_session_id && (
-                      <button
-                        type="button"
-                        disabled={
-                          actionBusy ||
-                          !project.workspace_path ||
-                          copilotStatus?.found === false
-                        }
-                        onClick={() =>
-                          handleStartSession(session.last_session_id)
-                        }
-                        className="inline-flex items-center gap-1 rounded-md bg-indigo-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
-                      >
-                        <Play className="h-3 w-3" />
-                        {t.wsResumeLastSession}
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      disabled={
-                        actionBusy ||
-                        !project.workspace_path ||
-                        copilotStatus?.found === false
-                      }
-                      onClick={() => handleStartSession(null)}
-                      className="rounded-md border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] text-slate-200 hover:bg-slate-700 disabled:opacity-50"
-                    >
-                      {t.wsNewSession}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleClearCachedPreview}
-                      className="rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-400 hover:bg-slate-800 hover:text-slate-200"
-                    >
-                      {t.wsClearPreview}
-                    </button>
-                  </div>
-                </div>
-              )}
-
-            {/* Floating In-Session Search Bar (Cmd/Ctrl+F) */}
-            {inSessionSearchOpen && (
-              <div className="flex items-center gap-2 border-b border-slate-800 bg-slate-900/95 px-4 py-2 text-xs">
-                <Search className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
-                <input
-                  ref={inSessionInputRef}
-                  type="text"
-                  value={inSessionQuery}
-                  onChange={(e) => setInSessionQuery(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Escape") {
-                      e.preventDefault();
-                      setInSessionSearchOpen(false);
-                    } else if (e.key === "Enter" && inSessionMatchIds.length > 0) {
-                      e.preventDefault();
-                      setInSessionMatchIdx((i) =>
-                        e.shiftKey
-                          ? (i - 1 + inSessionMatchIds.length) %
-                            inSessionMatchIds.length
-                          : (i + 1) % inSessionMatchIds.length,
-                      );
-                    }
-                  }}
-                  placeholder={t.searchInSessionPlaceholder}
-                  className="min-w-0 flex-1 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-100 placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
-                />
-                <span className="shrink-0 font-mono text-[11px] text-slate-400">
-                  {inSessionQuery.trim()
-                    ? inSessionMatchIds.length > 0
-                      ? `${((inSessionMatchIdx % inSessionMatchIds.length) + inSessionMatchIds.length) % inSessionMatchIds.length + 1} / ${inSessionMatchIds.length}`
-                      : t.searchInSessionNoMatches
-                    : ""}
-                </span>
-                <button
-                  type="button"
-                  disabled={inSessionMatchIds.length === 0}
-                  onClick={() =>
-                    setInSessionMatchIdx(
-                      (i) =>
-                        (i - 1 + inSessionMatchIds.length) %
-                        inSessionMatchIds.length,
-                    )
-                  }
-                  className="rounded border border-slate-700 bg-slate-800 p-1 text-slate-300 hover:bg-slate-700 disabled:opacity-40"
-                >
-                  <ChevronUp className="h-3.5 w-3.5" />
-                </button>
-                <button
-                  type="button"
-                  disabled={inSessionMatchIds.length === 0}
-                  onClick={() =>
-                    setInSessionMatchIdx(
-                      (i) => (i + 1) % inSessionMatchIds.length,
-                    )
-                  }
-                  className="rounded border border-slate-700 bg-slate-800 p-1 text-slate-300 hover:bg-slate-700 disabled:opacity-40"
-                >
-                  <ChevronDown className="h-3.5 w-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setInSessionSearchOpen(false)}
-                  className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-200"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              </div>
-            )}
-
-            {/* Conversation Timeline */}
-            <div
-              ref={scrollRef}
-              onScroll={handleTimelineScroll}
-              className="flex-1 overflow-y-auto overflow-x-hidden select-text px-4 py-4 space-y-4"
-            >
-              {!session || session.timeline.length === 0 ? (
-                <div className="mx-auto mt-6 max-w-xl rounded-2xl border border-slate-800 bg-slate-900/60 p-6">
-                  <div className="flex items-center gap-3">
-                    <div className="flex h-10 w-10 items-center justify-center rounded-xl border border-indigo-500/40 bg-indigo-950/70 text-indigo-300">
-                      <Bot className="h-5 w-5" />
-                    </div>
-                    <div>
-                      <h3 className="text-sm font-semibold text-slate-100">
-                        {project.name}
-                      </h3>
-                      <p className="text-xs text-slate-400">
-                        {project.description || project.workspace_path || t.wsWorkspaceMissing}
-                      </p>
-                    </div>
-                  </div>
-
-                  {/* Project context pills */}
-                  <div className="mt-4 flex flex-wrap gap-2 text-[11px]">
-                    <span className="inline-flex items-center gap-1 rounded-md border border-slate-800 bg-slate-950 px-2 py-1 text-slate-300">
-                      <Sparkles className="h-3 w-3 text-indigo-400" />
-                      {project.skills.length} {t.navSkills}
-                    </span>
-                    <span className="inline-flex items-center gap-1 rounded-md border border-slate-800 bg-slate-950 px-2 py-1 text-slate-300">
-                      <Layers className="h-3 w-3 text-emerald-400" />
-                      {project.repos.length} {t.navRepos}
-                    </span>
-                    {project.development_branch && (
-                      <span className="inline-flex items-center gap-1 rounded-md border border-slate-800 bg-slate-950 px-2 py-1 font-mono text-indigo-300">
-                        {project.development_branch}
-                      </span>
-                    )}
-                    <span className="inline-flex items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-950/50 px-2 py-1 text-emerald-300">
-                      <Network className="h-3 w-3" />
-                      {t.wsPeerBridgeReady}
-                    </span>
-                  </div>
-
-                  {copilotStatus && !copilotStatus.found && (
-                    <div className="mt-4 rounded-lg border border-amber-500/40 bg-amber-950/50 p-3 text-xs text-amber-200">
-                      <div className="font-semibold">{t.wsCopilotMissingTitle}</div>
-                      <p className="mt-1 text-amber-300/90">
-                        {t.wsCopilotMissingHint}
-                      </p>
-                    </div>
-                  )}
-
-                  {!project.workspace_path && (
-                    <div className="mt-4 flex items-center justify-between gap-3 rounded-lg border border-amber-500/40 bg-amber-950/50 p-3 text-xs text-amber-200">
-                      <span>{t.wsWorkspaceMissing}</span>
-                      <button
-                        type="button"
-                        onClick={() => onOpenProjectConfig(project.id)}
-                        className="inline-flex shrink-0 items-center gap-1 rounded-md bg-indigo-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-indigo-500"
-                      >
-                        <FolderOpen className="h-3.5 w-3.5" />
-                        {t.wsConfigureWorkspace}
-                      </button>
-                    </div>
-                  )}
-
-                  {project.workspace_path && copilotStatus?.found !== false && (
-                    <div className="mt-5 space-y-2">
-                      <div className="text-[11px] font-medium text-slate-400">
-                        {t.wsQuickStarters}
-                      </div>
-                      <div className="flex flex-wrap gap-2">
-                        {starterPrompts.map((sp) => (
-                          <button
-                            key={sp}
-                            type="button"
-                            onClick={() => sendPrompt(sp)}
-                            className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-left text-xs text-slate-200 transition hover:border-indigo-500/50 hover:bg-slate-800"
-                          >
-                            {sp}
-                          </button>
-                        ))}
-                      </div>
-
-                      {/* Cold-probed Recent ACP Sessions for One-Click Resume */}
-                      {(loadingRemoteSessions || remoteSessions.length > 0) && (
-                        <div className="pt-3 border-t border-slate-800/80 space-y-2">
-                          <div className="flex items-center gap-1.5 text-[11px] font-medium text-slate-400">
-                            <History className="h-3.5 w-3.5 text-indigo-400" />
-                            <span>{t.wsRecentAcpSessions}</span>
-                            {loadingRemoteSessions && (
-                              <Loader2 className="h-3 w-3 animate-spin text-indigo-400" />
-                            )}
-                          </div>
-                          {remoteSessions.length > 0 && (
-                            <div className="space-y-1.5">
-                              {remoteSessions.slice(0, 5).map((rs) => (
-                                <button
-                                  key={rs.session_id}
-                                  type="button"
-                                  disabled={actionBusy}
-                                  onClick={() =>
-                                    handleStartSession(rs.session_id)
-                                  }
-                                  className="flex w-full items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950/75 px-3 py-2 text-left text-xs transition hover:border-indigo-500/50 hover:bg-slate-800 disabled:opacity-50"
-                                >
-                                  <span className="truncate font-medium text-slate-200">
-                                    {rs.title || rs.session_id}
-                                  </span>
-                                  <span className="shrink-0 font-mono text-[10px] text-slate-400">
-                                    {rs.updated_at.slice(0, 16)}
-                                  </span>
-                                </button>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-              ) : (
-                <TimelineList
-                  timeline={session.timeline}
-                  inSessionSearchOpen={inSessionSearchOpen}
-                  activeInSessionMatchId={activeInSessionMatchId}
-                  inSessionMatchSet={inSessionMatchSet}
-                  onOpenLightbox={setLightboxImage}
-                  t={t}
-                />
-              )}
-            </div>
-
-            {/* Floating Jump to Latest button when user scrolled up */}
-            {!autoScrollLocked && (
-              <button
-                type="button"
-                onClick={scrollToBottom}
-                className="absolute right-5 bottom-36 z-20 inline-flex items-center gap-1 rounded-full border border-indigo-500/50 bg-slate-900/95 px-3 py-1 text-xs font-medium text-indigo-300 shadow-lg hover:bg-slate-800"
-              >
-                <ArrowDown className="h-3.5 w-3.5" />
-                {t.wsJumpLatest}
-              </button>
-            )}
-
-            {/* Pending ACP Permission Approval Cards */}
-            {session && session.pending_permissions.length > 0 && (
-              <div className="border-t border-amber-500/40 bg-amber-950/40 px-4 py-3 space-y-2.5">
-                {session.pending_permissions.map((perm) => (
-                  <div
-                    key={perm.request_id}
-                    className="rounded-xl border border-amber-500/40 bg-slate-900 p-3 shadow-md"
-                  >
-                    <div className="flex flex-wrap items-center gap-2">
-                      {perm.read_only ? (
-                        <ShieldCheck className="h-4 w-4 text-emerald-400" />
-                      ) : (
-                        <ShieldAlert className="h-4 w-4 text-amber-400" />
-                      )}
-                      <span className="text-xs font-semibold text-slate-100">
-                        {t.wsPermissionTitle}: {perm.title}
-                      </span>
-                      <span
-                        className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${
-                          perm.read_only
-                            ? "border-emerald-500/35 bg-emerald-950/60 text-emerald-300"
-                            : "border-amber-500/35 bg-amber-950/60 text-amber-300"
-                        }`}
-                      >
-                        {perm.read_only ? "read-only" : perm.kind || "action"}
-                      </span>
-                    </div>
-                    {perm.command_preview && (
-                      <pre className="mt-2 max-h-28 overflow-auto rounded-lg border border-slate-800 bg-slate-950 p-2 font-mono text-[11px] text-slate-200 whitespace-pre-wrap break-all">
-                        {perm.command_preview}
-                      </pre>
-                    )}
-                    <div className="mt-2.5 flex flex-wrap items-center gap-2">
-                      {perm.options.map((opt) => {
-                        const isReject = opt.kind.includes("reject");
-                        const isAllowAlways = opt.kind.includes("always");
-                        return (
-                          <button
-                            key={opt.option_id}
-                            type="button"
-                            onClick={() =>
-                              handlePermissionDecision(perm, opt.option_id)
-                            }
-                            className={`rounded-lg px-3 py-1 text-xs font-medium transition ${
-                              isReject
-                                ? "border border-rose-500/40 bg-rose-950/60 text-rose-300 hover:bg-rose-900/60"
-                                : isAllowAlways
-                                  ? "border border-emerald-500/40 bg-emerald-950/60 text-emerald-300 hover:bg-emerald-900/60"
-                                  : "bg-indigo-600 text-white hover:bg-indigo-500"
-                            }`}
-                          >
-                            {opt.name}
-                          </button>
-                        );
-                      })}
-                      <button
-                        type="button"
-                        onClick={() => handlePermissionDecision(perm, null)}
-                        className="ml-auto rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-700"
-                      >
-                        {t.cancel}
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {/* Queued Follow-Up Chips */}
-            {queuedPrompts.length > 0 && (
-              <div className="border-t border-slate-800 bg-slate-900/60 px-4 py-2 space-y-1">
-                <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-                  {t.wsQueuedMessages} ({queuedPrompts.length})
-                </div>
-                <div className="flex flex-wrap gap-1.5">
-                  {queuedPrompts.map((q, idx) => (
-                    <span
-                      key={idx}
-                      className="inline-flex max-w-xs items-center gap-1.5 rounded-md border border-indigo-500/35 bg-indigo-950/60 px-2 py-0.5 text-xs text-indigo-300"
-                    >
-                      <span className="truncate">
-                        {q.text ||
-                          q.attachments.map((a) => a.name).join(", ")}
-                      </span>
-                      {q.attachments.length > 0 && (
-                        <span className="shrink-0 rounded bg-indigo-900/80 px-1 font-mono text-[10px] text-indigo-200">
-                          +{q.attachments.length}
-                        </span>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setQueuedPrompts((prev) =>
-                            prev.filter((_, i) => i !== idx),
-                          )
-                        }
-                        className="hover:text-slate-100"
-                      >
-                        <X className="h-3 w-3" />
-                      </button>
-                    </span>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            {/* Composer */}
-            <div className="relative border-t border-slate-800 bg-slate-900/90 px-4 py-3">
-              {/* Grouped two-stage slash command & skill autocomplete popup */}
-              {slashSuggestions.length > 0 && (
-                <div className="absolute right-4 bottom-full left-4 z-30 mb-1.5 flex max-h-72 flex-col overflow-hidden rounded-xl border border-slate-700 bg-slate-900 shadow-2xl">
-                  {!isLive && (
-                    <div className="border-b border-slate-800 bg-slate-950/80 px-3 py-1 text-[10px] text-amber-300">
-                      {t.slashColdStartHint}
-                    </div>
-                  )}
-                  <div className="flex-1 overflow-y-auto p-1.5">
-                    {slashSuggestions.map((item, idx) => {
-                      const prevSection =
-                        idx > 0 ? slashSuggestions[idx - 1].section : null;
-                      const showHeader = item.section !== prevSection;
-                      const sectionLabel =
-                        item.section === "builtin"
-                          ? t.slashSectionBuiltin
-                          : item.section === "skill"
-                            ? t.slashSectionSkills
-                            : t.slashSectionArgs;
-                      return (
-                        <React.Fragment key={item.id}>
-                          {showHeader && (
-                            <div
-                              className={`px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400 ${
-                                idx > 0
-                                  ? "mt-1 border-t border-slate-800 pt-1.5"
-                                  : ""
-                              }`}
-                            >
-                              {sectionLabel}
-                            </div>
-                          )}
-                          <button
-                            ref={(el) => {
-                              slashItemRefs.current[idx] = el;
-                            }}
-                            type="button"
-                            onMouseEnter={() => setSlashIndex(idx)}
-                            onClick={() => applySlashSuggestion(item, "execute")}
-                            className={`flex w-full items-center justify-between gap-3 rounded-lg px-2.5 py-1.5 text-left text-xs transition cursor-pointer ${
-                              idx === slashIndex
-                                ? "bg-indigo-600 text-white"
-                                : "text-slate-200 hover:bg-slate-800"
-                            }`}
-                          >
-                            <div className="flex min-w-0 items-center gap-2">
-                              <span className="shrink-0 font-mono font-semibold">
-                                {item.label}
-                              </span>
-                              {item.hint && (
-                                <span
-                                  className={`shrink-0 rounded px-1 py-0.5 font-mono text-[10px] ${
-                                    idx === slashIndex
-                                      ? "bg-white/15 text-white/90"
-                                      : "bg-slate-800 text-slate-400"
-                                  }`}
-                                >
-                                  {item.hint}
-                                </span>
-                              )}
-                              {item.isActive && (
-                                <span
-                                  className={`inline-flex shrink-0 items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium ${
-                                    idx === slashIndex
-                                      ? "bg-white/20 text-white"
-                                      : "bg-emerald-950/70 text-emerald-300"
-                                  }`}
-                                >
-                                  <Check className="h-2.5 w-2.5" />
-                                  {t.slashActiveBadge}
-                                </span>
-                              )}
-                            </div>
-                            <span
-                              className={`min-w-0 truncate text-[11px] ${
-                                idx === slashIndex
-                                  ? "text-white/85"
-                                  : "text-slate-400"
-                              }`}
-                            >
-                              {item.description}
-                            </span>
-                          </button>
-                        </React.Fragment>
-                      );
-                    })}
-                  </div>
-                  <div className="border-t border-slate-800 bg-slate-950/80 px-3 py-1 text-[10px] text-slate-400">
-                    {t.slashNavHint}
-                  </div>
-                </div>
-              )}
-
-              {/* @file workspace mention autocomplete popup */}
-              {slashSuggestions.length === 0 && mentionQuery !== null && (
-                <div className="absolute right-4 bottom-full left-4 z-30 mb-1.5 flex max-h-64 flex-col overflow-hidden rounded-xl border border-slate-700 bg-slate-900 shadow-2xl">
-                  <div className="flex items-center justify-between border-b border-slate-800 bg-slate-950/80 px-3 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-                    <span>{t.mentionFilesHeader}</span>
-                    {mentionLoading && (
-                      <Loader2 className="h-3 w-3 animate-spin text-indigo-400" />
-                    )}
-                  </div>
-                  <div className="overflow-y-auto p-1">
-                    {mentionResults.length === 0 ? (
-                      <div className="px-3 py-2 text-xs text-slate-500">
-                        {mentionLoading ? t.loading : t.mentionNoFiles}
-                      </div>
-                    ) : (
-                      mentionResults.map((entry, idx) => (
-                        <button
-                          key={entry.relative_path}
-                          ref={(el) => {
-                            mentionItemRefs.current[idx] = el;
-                          }}
-                          type="button"
-                          onMouseEnter={() => setMentionIndex(idx)}
-                          onClick={() => applyMentionSuggestion(entry)}
-                          className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
-                            idx === mentionIndex
-                              ? "bg-indigo-600 text-white"
-                              : "text-slate-200 hover:bg-slate-800"
-                          }`}
-                        >
-                          <div className="flex min-w-0 items-center gap-2">
-                            <FileCode className="h-3.5 w-3.5 shrink-0 opacity-80" />
-                            <span className="truncate font-mono">
-                              {entry.relative_path}
-                            </span>
-                          </div>
-                          <span
-                            className={`shrink-0 font-mono text-[10px] ${
-                              idx === mentionIndex
-                                ? "text-white/80"
-                                : "text-slate-500"
-                            }`}
-                          >
-                            {formatFileSize(entry.size_bytes)}
-                          </span>
-                        </button>
-                      ))
-                    )}
-                  </div>
-                </div>
-              )}
-
-              {/* Drag handle to freely resize composer textarea height */}
-              <div
-                role="separator"
-                aria-orientation="horizontal"
-                title={t.ctrlResizeComposerHint}
-                onPointerDown={handleComposerResizePointerDown}
-                onDoubleClick={handleResetComposerHeight}
-                className="group -mt-1.5 mb-1 flex h-2.5 cursor-row-resize select-none items-center justify-center"
-              >
-                <div
-                  className={`h-0.5 w-10 rounded-full transition-colors ${
-                    draggingComposer
-                      ? "bg-indigo-400"
-                      : "bg-slate-800 group-hover:bg-indigo-500/70"
-                  }`}
-                />
-              </div>
-
-              {/* Pending attachment chips (screenshots & @mentioned/dropped files) */}
-              {pendingAttachments.length > 0 && (
-                <div className="mb-2 flex flex-wrap items-center gap-1.5">
-                  {pendingAttachments.map((item) => (
-                    <div
-                      key={item.id}
-                      className="inline-flex max-w-[240px] items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-[11px] text-slate-200"
-                    >
-                      {item.attachment.kind === "image" && item.previewUrl ? (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setLightboxImage({
-                              src: item.previewUrl!,
-                              name: item.attachment.name,
-                            })
-                          }
-                          className="shrink-0 overflow-hidden rounded border border-slate-700"
-                        >
-                          <img
-                            src={item.previewUrl}
-                            alt={item.attachment.name}
-                            className="h-6 w-6 object-cover"
-                          />
-                        </button>
-                      ) : (
-                        <FileCode className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
-                      )}
-                      <span
-                        className="truncate font-mono"
-                        title={
-                          item.attachment.kind === "file"
-                            ? item.attachment.relative_path
-                            : item.attachment.name
-                        }
-                      >
-                        {item.attachment.kind === "file"
-                          ? item.attachment.relative_path
-                          : item.attachment.name}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setPendingAttachments((prev) =>
-                            prev.filter((p) => p.id !== item.id),
-                          )
-                        }
-                        className="shrink-0 rounded p-0.5 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
-                        aria-label={t.cancel}
-                      >
-                        <X className="h-3 w-3" />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              <input
-                ref={fileInputRef}
-                type="file"
-                multiple
-                accept="image/*,.txt,.md,.json,.ts,.tsx,.js,.jsx,.rs,.py,.go,.java,.c,.cpp,.h,.css,.html,.yaml,.yml,.toml,.sh,.sql,.xml,.csv,.log"
-                className="hidden"
-                onChange={(e) => {
-                  const files = Array.from(e.target.files ?? []);
-                  if (files.length > 0) {
-                    void attachBrowserFiles(files);
-                  }
-                  e.target.value = "";
-                }}
-              />
-
-              <div className="flex min-w-0 items-end gap-2 rounded-xl border border-slate-700 bg-slate-950 px-2.5 py-2 focus-within:border-indigo-500">
-                <ComposerControlBar
-                  session={session}
-                  configOptions={effectiveConfigOptions}
-                  configLoading={loadingDefaultConfig}
-                  isLive={isLive}
-                  isBusyTurn={isBusyTurn}
-                  usagePct={usagePct}
-                  formatTokens={formatTokens}
-                  accountUsage={accountUsage}
-                  accountUsageLoading={accountUsageLoading}
-                  accountUsageError={accountUsageError}
-                  onRefreshAccountUsage={refreshAccountUsage}
-                  onConfigChange={handleConfigChange}
-                  onRunSilentCommand={runSilentSlashCommand}
-                  onSendPrompt={(cmd) => void sendPrompt(cmd)}
-                  onInsertPrompt={(text) => {
-                    setSlashDismissed(false);
-                    setDraft((prev) => (prev.trim() ? `${prev} ${text}` : text));
-                    textareaRef.current?.focus();
-                  }}
-                  onOpenSlashMenu={() => {
-                    setSlashDismissed(false);
-                    setDraft((prev) => (prev.startsWith("/") ? prev : "/"));
-                    textareaRef.current?.focus();
-                  }}
-                  mcpServers={mcpServers}
-                  mcpRawOutput={mcpRawOutput}
-                  mcpLoading={mcpLoading}
-                  onRefreshMcp={refreshMcpServers}
-                  t={t}
-                />
-
-                <button
-                  type="button"
-                  disabled={!project.workspace_path}
-                  onClick={() => fileInputRef.current?.click()}
-                  title={t.attachFilesTooltip}
-                  className="inline-flex shrink-0 items-center justify-center rounded-lg border border-slate-800 bg-slate-900 p-1.5 text-slate-400 transition hover:border-slate-700 hover:bg-slate-800 hover:text-slate-100 disabled:opacity-40"
-                >
-                  <Paperclip className="h-3.5 w-3.5" />
-                </button>
-
-                <textarea
-                  ref={textareaRef}
-                  rows={1}
-                  wrap="soft"
-                  value={draft}
-                  onChange={(e) => {
-                    const nextVal = e.target.value;
-                    setSlashDismissed(false);
-                    setDraft(nextVal);
-                    const cursor = e.target.selectionStart ?? nextVal.length;
-                    setMentionQuery(extractAtMention(nextVal, cursor));
-                  }}
-                  onClick={(e) => {
-                    const el = e.currentTarget;
-                    setMentionQuery(
-                      extractAtMention(el.value, el.selectionStart ?? el.value.length),
-                    );
-                  }}
-                  onPaste={handleComposerPaste}
-                  onKeyDown={handleComposerKeyDown}
-                  placeholder={
-                    isBusyTurn
-                      ? t.wsComposerBusyPlaceholder
-                      : t.wsComposerPlaceholder
-                  }
-                  disabled={!project.workspace_path}
-                  style={
-                    composerHeight !== null
-                      ? { height: `${composerHeight}px` }
-                      : undefined
-                  }
-                  className="min-h-[28px] min-w-0 flex-1 resize-none overflow-x-hidden overflow-y-hidden break-words bg-transparent py-1 text-xs leading-relaxed text-slate-100 placeholder-slate-500 focus:outline-none disabled:opacity-50"
-                />
-
-                {isBusyTurn && (
-                  <>
-                    <button
-                      type="button"
-                      disabled={!draft.trim() && pendingAttachments.length === 0}
-                      onClick={() => sendPrompt(undefined, true)}
-                      title={t.wsQueueFollowUp}
-                      className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-40"
-                    >
-                      <Clock className="h-3.5 w-3.5" />
-                      {t.wsQueue}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleCancelTurn}
-                      title={t.wsStopTurn}
-                      className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-950/70 px-2.5 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-900/70"
-                    >
-                      <Square className="h-3.5 w-3.5" />
-                      {t.wsStopTurn}
-                    </button>
-                  </>
-                )}
-
-                <button
-                  type="button"
-                  disabled={
-                    (!draft.trim() && pendingAttachments.length === 0) ||
-                    !project.workspace_path ||
-                    actionBusy
-                  }
-                  onClick={() => sendPrompt()}
-                  className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-indigo-500 disabled:opacity-40"
-                >
-                  <Send className="h-3.5 w-3.5" />
-                  {isBusyTurn && session?.steering_supported
-                    ? t.wsSteer
-                    : t.wsSend}
-                </button>
-              </div>
-
-              <div className="mt-1 flex items-center justify-between text-[10px] text-slate-500">
-                <span>{t.wsComposerHint}</span>
-                {session?.agent_name && (
-                  <span className="font-mono">
-                    {session.agent_name} {session.agent_version}
-                  </span>
-                )}
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* Draggable Split Divider */}
-        {layoutMode === "split" && (
-          <div
-            role="separator"
-            aria-orientation="vertical"
-            title={t.wsResizeSplitHint}
-            onPointerDown={handleSplitPointerDown}
-            onDoubleClick={handleResetSplit}
-            className={`group relative w-1.5 shrink-0 cursor-col-resize border-r border-slate-800 transition-colors ${
-              draggingSplit
-                ? "bg-indigo-500/50"
-                : "bg-slate-900/40 hover:bg-indigo-500/35"
-            }`}
-          >
-            <div className="pointer-events-none absolute inset-y-0 left-1/2 w-0.5 -translate-x-1/2 bg-transparent group-hover:bg-indigo-400/80" />
-          </div>
-        )}
-
-        {/* Right: Built-in Git Code Review Panel */}
-        {layoutMode !== "chat" && (
-          <div className="min-h-0 min-w-0 flex-1 overflow-hidden">
-            <ErrorBoundary variant="panel" resetKey={project.id}>
-              <CodeReviewPanel
-                key={project.id}
-                projectId={project.id}
-                t={t}
-                compact={layoutMode === "split"}
-                refreshSignal={reviewRefreshTick}
-                prStatusEnabled={prStatusEnabled}
-                prReviewPollMinutes={prReviewPollMinutes}
-                onAskAgent={handleAskFromReview}
-                onSendDiffToPeer={
-                  otherProjects.length > 0 ? handleSendDiffToPeer : undefined
-                }
-              />
-            </ErrorBoundary>
-          </div>
-        )}
-
-        {/* Cross-Project Peer Collaboration Drawer */}
-        {peerDrawerOpen && (
-          <PeerCollaborationDrawer
-            session={session}
-            otherProjects={otherProjects}
-            badgesByProject={badgesByProject}
-            unreadPeerCount={unreadPeerCount}
-            peerObserveLoading={peerObserveLoading}
-            peerObservation={peerObservation}
-            peerMode={peerMode}
-            peerTargetId={peerTargetId}
-            peerMsgText={peerMsgText}
-            peerIncludeContext={peerIncludeContext}
-            peerDeliverToAgent={peerDeliverToAgent}
-            peerWaitReply={peerWaitReply}
-            peerBusy={peerBusy}
-            peerTextareaRef={peerTextareaRef}
-            statusDotClass={statusDotClass}
-            statusLabel={statusLabel}
-            onClose={() => setPeerDrawerOpen(false)}
-            onTogglePeerPolicy={handleTogglePeerPolicy}
-            onMarkInboxRead={handleMarkInboxRead}
-            onObservePeer={handleObservePeer}
-            onInjectObservation={handleInjectObservation}
-            onClearObservation={() => setPeerObservation(null)}
-            onSelectProject={onSelectProject}
-            onSetPeerMode={setPeerMode}
-            onSetPeerTargetId={setPeerTargetId}
-            onSetPeerMsgText={setPeerMsgText}
-            onSetPeerIncludeContext={setPeerIncludeContext}
-            onSetPeerDeliverToAgent={setPeerDeliverToAgent}
-            onSetPeerWaitReply={setPeerWaitReply}
-            onSendPeerMessage={handleSendPeerMessage}
-            t={t}
-          />
-        )}
-      </div>
-
-      <SessionSearchModal
-        open={historySearchOpen}
-        onClose={() => setHistorySearchOpen(false)}
-        currentProjectId={project.id}
-        currentProjectName={project.name}
-        onSelectHit={handleSelectSearchHit}
-        t={t}
-      />
-
-      {lightboxImage && (
+      {/* Mandatory Close Tab Confirmation Modal */}
+      {closeConfirm && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-6 backdrop-blur-sm"
-          onClick={() => setLightboxImage(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+          onClick={() => {
+            if (!closingTabBusy) setCloseConfirm(null);
+          }}
         >
           <div
-            className="relative flex max-h-[90vh] max-w-[90vw] flex-col items-center gap-2"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="close-tab-confirm-title"
+            className="w-full max-w-md rounded-2xl border border-slate-700 bg-slate-900 p-5 shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex w-full items-center justify-between gap-4 text-xs text-slate-200">
-              <span className="truncate font-mono">{lightboxImage.name}</span>
+            <div className="flex items-start gap-3">
+              <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-amber-500/30 bg-amber-500/10 text-amber-400">
+                <AlertTriangle className="h-5 w-5" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <h3
+                  id="close-tab-confirm-title"
+                  className="text-sm font-semibold text-slate-100"
+                >
+                  {t.wsCloseTabConfirmTitle}
+                </h3>
+                <p className="mt-1.5 text-xs leading-relaxed text-slate-300">
+                  {(closeConfirm.isLastTab
+                    ? t.wsCloseLastTabConfirmBody
+                    : t.wsCloseTabConfirmBody
+                  )
+                    .replace("{title}", closeConfirm.tab.title)
+                    .replace("{name}", closeConfirm.tab.title)}
+                </p>
+
+                {closeConfirmIsBusy && (
+                  <div className="mt-3 rounded-lg border border-amber-500/30 bg-amber-950/40 px-3 py-2 text-xs text-amber-200">
+                    {t.wsCloseTabBusyWarning.replace(
+                      "{status}",
+                      closeConfirmStatus,
+                    )}
+                  </div>
+                )}
+
+                {closeConfirm.tab.terminalOpen && (
+                  <div className="mt-2 rounded-lg border border-slate-700/80 bg-slate-950/70 px-3 py-2 text-xs text-slate-300">
+                    {t.wsCloseTabTerminalNote}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="mt-5 flex items-center justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setLightboxImage(null)}
-                className="rounded-lg border border-slate-700 bg-slate-900 p-1 text-slate-300 hover:bg-slate-800 hover:text-white"
+                disabled={closingTabBusy}
+                onClick={() => setCloseConfirm(null)}
+                className="rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-slate-700 disabled:opacity-50"
               >
-                <X className="h-4 w-4" />
+                {t.cancel}
+              </button>
+              <button
+                type="button"
+                disabled={closingTabBusy}
+                onClick={() => void handleConfirmCloseTab()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-rose-500 disabled:opacity-50"
+              >
+                {closingTabBusy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                {t.wsConfirmCloseTabAction}
               </button>
             </div>
-            <img
-              src={lightboxImage.src}
-              alt={lightboxImage.name}
-              className="max-h-[82vh] max-w-[88vw] rounded-xl border border-slate-700 object-contain shadow-2xl"
-            />
           </div>
         </div>
       )}

@@ -1,7 +1,10 @@
+mod terminal;
+
 use helena_core::acp::{
-    check_copilot_binary_status, fetch_copilot_account_usage, AgentHub, AgentSessionSnapshot,
-    CopilotAccountUsage, CopilotBinaryStatus, PeerPolicy, ProjectAgentStatusBadge,
-    PromptAttachment, RemoteSessionInfo, SessionConfigOption, SessionSearchHit,
+    check_copilot_binary_status, list_copilot_accounts, resolve_copilot_binary, AgentHub,
+    AgentSessionSnapshot, CopilotAccountSwitchResult, CopilotAccountUsage, CopilotAccountsState,
+    CopilotBinaryStatus, PeerPolicy, ProjectAgentStatusBadge, PromptAttachment, RemoteSessionInfo,
+    SessionConfigOption, SessionSearchHit,
 };
 use helena_core::git::{
     inspect_project_worktrees, probe_git_repo, probe_git_repos_batch, GitRepoProbe, WorktreeStatus,
@@ -31,15 +34,16 @@ use helena_core::workspace::{
     WorkspaceScanResult,
 };
 use helena_core::{
-    HelenaStore, InstructionDoc, InstructionLayer, LibraryConfig, LibrarySnapshot, McpPackage,
-    ProjectProfile, RepoCatalogEntry, SkillDetail,
+    CopilotAccountRef, HelenaStore, InstructionDoc, InstructionLayer, LibraryConfig,
+    LibrarySnapshot, McpPackage, ProjectProfile, RepoCatalogEntry, SkillDetail,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use tauri::{Emitter, Manager, RunEvent, State};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
+use terminal::{TerminalManager, TerminalSessionInfo};
 
 fn default_theme() -> String {
     "helena-dark".into()
@@ -55,6 +59,10 @@ const MAX_PR_REVIEW_POLL_MINUTES: u32 = 1440;
 
 fn default_pr_review_poll_minutes() -> u32 {
     DEFAULT_PR_REVIEW_POLL_MINUTES
+}
+
+fn default_external_terminal() -> String {
+    "system".to_string()
 }
 
 fn clamp_pr_review_poll_minutes(minutes: u32) -> u32 {
@@ -77,6 +85,8 @@ pub struct AppSettings {
     pub github_pr_status: bool,
     #[serde(default = "default_pr_review_poll_minutes")]
     pub github_pr_review_poll_minutes: u32,
+    #[serde(default = "default_external_terminal")]
+    pub external_terminal: String,
 }
 
 impl Default for AppSettings {
@@ -92,8 +102,23 @@ impl Default for AppSettings {
             auto_keep_awake: false,
             github_pr_status: true,
             github_pr_review_poll_minutes: DEFAULT_PR_REVIEW_POLL_MINUTES,
+            external_terminal: default_external_terminal(),
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerminalOption {
+    pub id: String,
+    pub name: String,
+    pub available: bool,
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerminalDetectionResult {
+    pub os: String,
+    pub options: Vec<TerminalOption>,
 }
 
 #[derive(Debug, Default)]
@@ -283,6 +308,7 @@ struct AppState {
     settings: Mutex<AppSettings>,
     hub: Arc<AgentHub>,
     keep_awake: KeepAwakeManager,
+    terminal_manager: TerminalManager,
 }
 
 fn settings_file_path() -> PathBuf {
@@ -881,6 +907,17 @@ async fn agent_stop_session(
         .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+async fn agent_close_tab_session(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<(), String> {
+    let hub = Arc::clone(&state.hub);
+    tauri::async_runtime::spawn_blocking(move || hub.close_session_tab(&project_id))
+        .await
+        .map_err(|e| e.to_string())
+}
+
 #[derive(Debug, Clone, Serialize)]
 struct WorkspaceFileEntry {
     relative_path: String,
@@ -1091,12 +1128,190 @@ async fn agent_get_config_options(
 }
 
 #[tauri::command]
-async fn agent_get_account_usage() -> Result<CopilotAccountUsage, String> {
-    tauri::async_runtime::spawn_blocking(|| {
-        fetch_copilot_account_usage().map_err(|e| e.to_string())
+async fn agent_get_account_usage(
+    state: State<'_, AppState>,
+    project_id: Option<String>,
+) -> Result<CopilotAccountUsage, String> {
+    let hub = Arc::clone(&state.hub);
+    tauri::async_runtime::spawn_blocking(move || {
+        hub.fetch_account_usage_for_project(project_id.as_deref())
+            .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn get_copilot_accounts() -> Result<CopilotAccountsState, String> {
+    tauri::async_runtime::spawn_blocking(|| list_copilot_accounts().map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn switch_copilot_account(
+    state: State<'_, AppState>,
+    login: String,
+    host: String,
+) -> Result<CopilotAccountSwitchResult, String> {
+    let hub = Arc::clone(&state.hub);
+    let target = CopilotAccountRef { login, host };
+    tauri::async_runtime::spawn_blocking(move || {
+        hub.switch_global_account(&target)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn set_project_copilot_account(
+    state: State<'_, AppState>,
+    project_id: String,
+    account: Option<CopilotAccountRef>,
+) -> Result<CopilotAccountSwitchResult, String> {
+    let hub = Arc::clone(&state.hub);
+    tauri::async_runtime::spawn_blocking(move || {
+        hub.set_project_account(&project_id, account)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn configured_external_terminal(state: &State<'_, AppState>) -> String {
+    state
+        .settings
+        .lock()
+        .ok()
+        .map(|s| s.external_terminal.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(default_external_terminal)
+}
+
+#[tauri::command]
+fn open_copilot_login_terminal(state: State<'_, AppState>) -> Result<(), String> {
+    let copilot_cmd = resolve_copilot_binary()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|| "copilot".to_string());
+    let preferred = configured_external_terminal(&state);
+
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let script_path = std::env::temp_dir().join(format!(
+            "helena-copilot-login-{}.command",
+            std::process::id()
+        ));
+        let escaped = copilot_cmd.replace('\'', "'\\''");
+        let script = format!(
+            "#!/bin/sh\ntrap 'rm -f \"$0\"' EXIT\nprintf '\\nStarting GitHub Copilot CLI login...\\n\\n'\n'{}' login\nprintf '\\nDone. You can return to Helena and click Refresh.\\n'\n",
+            escaped
+        );
+        fs::write(&script_path, script)
+            .map_err(|e| format!("Failed to prepare login script: {e}"))?;
+        let mut perms = fs::metadata(&script_path)
+            .map_err(|e| e.to_string())?
+            .permissions();
+        perms.set_mode(0o700);
+        fs::set_permissions(&script_path, perms).map_err(|e| e.to_string())?;
+
+        match preferred.as_str() {
+            "kitty" => {
+                let mut cmd = std::process::Command::new("open");
+                cmd.args(["-na", "kitty", "--args", "sh"]).arg(&script_path);
+                if spawn_reaped(cmd).is_ok() {
+                    return Ok(());
+                }
+            }
+            "iterm" => {
+                let app_name = if macos_app_exists("iTerm.app") {
+                    "iTerm"
+                } else {
+                    "iTerm2"
+                };
+                let mut cmd = std::process::Command::new("open");
+                cmd.arg("-a").arg(app_name).arg(&script_path);
+                if spawn_reaped(cmd).is_ok() {
+                    return Ok(());
+                }
+            }
+            _ => {}
+        }
+
+        let mut cmd = std::process::Command::new("open");
+        cmd.arg("-a").arg("Terminal").arg(&script_path);
+        spawn_reaped(cmd).map_err(|e| format!("Failed to launch Terminal: {e}"))?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        match preferred.as_str() {
+            "pwsh" => {
+                let mut cmd = std::process::Command::new("pwsh");
+                cmd.args(["-NoExit", "-Command", &format!("& '{}' login", copilot_cmd)]);
+                if spawn_reaped(cmd).is_ok() {
+                    return Ok(());
+                }
+            }
+            "powershell" => {
+                let mut cmd = std::process::Command::new("powershell");
+                cmd.args(["-NoExit", "-Command", &format!("& '{}' login", copilot_cmd)]);
+                if spawn_reaped(cmd).is_ok() {
+                    return Ok(());
+                }
+            }
+            "cmd" => {
+                let mut cmd = std::process::Command::new("cmd");
+                cmd.args(["/C", "start", "", "cmd", "/K", &copilot_cmd, "login"]);
+                spawn_reaped(cmd).map_err(|e| format!("Failed to launch cmd: {e}"))?;
+                return Ok(());
+            }
+            _ => {}
+        }
+        let mut wt_cmd = std::process::Command::new("wt");
+        wt_cmd.args(["cmd", "/K", &copilot_cmd, "login"]);
+        if spawn_reaped(wt_cmd).is_ok() {
+            return Ok(());
+        }
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.args(["/C", "start", "", "cmd", "/K", &copilot_cmd, "login"]);
+        spawn_reaped(cmd).map_err(|e| format!("Failed to launch terminal: {e}"))?;
+        Ok(())
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let escaped = copilot_cmd.replace('\'', "'\\''");
+        let shell_line = format!("'{escaped}' login; printf '\\nPress Enter to close...'; read -r _");
+        let candidates: &[(&str, &[&str])] = &[
+            ("kitty", &["sh", "-c"]),
+            ("alacritty", &["-e", "sh", "-c"]),
+            ("wezterm", &["start", "--", "sh", "-c"]),
+            ("gnome-terminal", &["--", "sh", "-c"]),
+            ("konsole", &["-e", "sh", "-c"]),
+            ("x-terminal-emulator", &["-e", "sh", "-c"]),
+            ("xterm", &["-e", "sh", "-c"]),
+        ];
+        if preferred != "system" {
+            if let Some((bin, args)) = candidates.iter().find(|(b, _)| *b == preferred.as_str()) {
+                let mut cmd = std::process::Command::new(bin);
+                cmd.args(*args).arg(&shell_line);
+                if spawn_reaped(cmd).is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+        for (bin, args) in candidates {
+            let mut cmd = std::process::Command::new(bin);
+            cmd.args(*args).arg(&shell_line);
+            if spawn_reaped(cmd).is_ok() {
+                return Ok(());
+            }
+        }
+        Err("No terminal emulator found; please run `copilot login` in your terminal.".into())
+    }
 }
 
 #[tauri::command]
@@ -1211,7 +1426,242 @@ fn open_in_file_manager(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn open_in_terminal(path: String) -> Result<(), String> {
+fn detect_installed_terminals() -> TerminalDetectionResult {
+    #[cfg(target_os = "macos")]
+    {
+        let iterm_available = macos_app_exists("iTerm.app") || macos_app_exists("iTerm2.app");
+        let kitty_available = macos_app_exists("kitty.app") || cli_on_path("kitty");
+        TerminalDetectionResult {
+            os: "macos".to_string(),
+            options: vec![
+                TerminalOption {
+                    id: "system".to_string(),
+                    name: "Terminal.app".to_string(),
+                    available: true,
+                    is_default: true,
+                },
+                TerminalOption {
+                    id: "iterm".to_string(),
+                    name: "iTerm".to_string(),
+                    available: iterm_available,
+                    is_default: false,
+                },
+                TerminalOption {
+                    id: "kitty".to_string(),
+                    name: "Kitty".to_string(),
+                    available: kitty_available,
+                    is_default: false,
+                },
+            ],
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        TerminalDetectionResult {
+            os: "windows".to_string(),
+            options: vec![
+                TerminalOption {
+                    id: "system".to_string(),
+                    name: "System Default".to_string(),
+                    available: true,
+                    is_default: true,
+                },
+                TerminalOption {
+                    id: "wt".to_string(),
+                    name: "Windows Terminal".to_string(),
+                    available: cli_on_path("wt"),
+                    is_default: false,
+                },
+                TerminalOption {
+                    id: "pwsh".to_string(),
+                    name: "PowerShell 7".to_string(),
+                    available: cli_on_path("pwsh"),
+                    is_default: false,
+                },
+                TerminalOption {
+                    id: "powershell".to_string(),
+                    name: "Windows PowerShell".to_string(),
+                    available: cli_on_path("powershell"),
+                    is_default: false,
+                },
+                TerminalOption {
+                    id: "cmd".to_string(),
+                    name: "Command Prompt".to_string(),
+                    available: true,
+                    is_default: false,
+                },
+            ],
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let specs: &[(&str, &str)] = &[
+            ("kitty", "Kitty"),
+            ("alacritty", "Alacritty"),
+            ("wezterm", "WezTerm"),
+            ("gnome-terminal", "GNOME Terminal"),
+            ("konsole", "Konsole"),
+            ("xterm", "XTerm"),
+        ];
+        let mut options = vec![TerminalOption {
+            id: "system".to_string(),
+            name: "System Default".to_string(),
+            available: true,
+            is_default: true,
+        }];
+        for (id, name) in specs {
+            options.push(TerminalOption {
+                id: (*id).to_string(),
+                name: (*name).to_string(),
+                available: cli_on_path(id),
+                is_default: false,
+            });
+        }
+        TerminalDetectionResult {
+            os: "linux".to_string(),
+            options,
+        }
+    }
+}
+
+fn launch_external_terminal_at(dir: &Path, preferred: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        match preferred {
+            "kitty" => {
+                if !macos_app_exists("kitty.app") && !cli_on_path("kitty") {
+                    return Err(
+                        "Kitty is not installed. Install Kitty or choose another terminal in Settings."
+                            .into(),
+                    );
+                }
+                let mut cmd = std::process::Command::new("open");
+                cmd.args(["-na", "kitty", "--args", "--directory"]).arg(dir);
+                spawn_reaped(cmd).map_err(|e| format!("Failed to launch Kitty: {e}"))?;
+                Ok(())
+            }
+            "iterm" => {
+                let app_name = if macos_app_exists("iTerm.app") {
+                    "iTerm"
+                } else if macos_app_exists("iTerm2.app") {
+                    "iTerm2"
+                } else {
+                    return Err(
+                        "iTerm is not installed. Install iTerm2 or choose another terminal in Settings."
+                            .into(),
+                    );
+                };
+                let mut cmd = std::process::Command::new("open");
+                cmd.arg("-a").arg(app_name).arg(dir);
+                spawn_reaped(cmd).map_err(|e| format!("Failed to launch {app_name}: {e}"))?;
+                Ok(())
+            }
+            _ => {
+                let mut cmd = std::process::Command::new("open");
+                cmd.arg("-a").arg("Terminal").arg(dir);
+                spawn_reaped(cmd).map_err(|e| format!("Failed to launch Terminal: {e}"))?;
+                Ok(())
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        match preferred {
+            "wt" => {
+                let mut wt_cmd = std::process::Command::new("wt");
+                wt_cmd.arg("-d").arg(dir);
+                spawn_reaped(wt_cmd)
+                    .map_err(|e| format!("Failed to launch Windows Terminal: {e}"))?;
+                return Ok(());
+            }
+            "pwsh" => {
+                let mut cmd = std::process::Command::new("cmd");
+                cmd.args(["/C", "start", "", "/D"]).arg(dir).arg("pwsh");
+                spawn_reaped(cmd).map_err(|e| format!("Failed to launch PowerShell 7: {e}"))?;
+                return Ok(());
+            }
+            "powershell" => {
+                let mut cmd = std::process::Command::new("cmd");
+                cmd.args(["/C", "start", "", "/D"]).arg(dir).arg("powershell");
+                spawn_reaped(cmd)
+                    .map_err(|e| format!("Failed to launch Windows PowerShell: {e}"))?;
+                return Ok(());
+            }
+            "cmd" => {
+                let mut cmd = std::process::Command::new("cmd");
+                cmd.args(["/C", "start", "", "/D"]).arg(dir).arg("cmd");
+                spawn_reaped(cmd).map_err(|e| format!("Failed to launch cmd: {e}"))?;
+                return Ok(());
+            }
+            _ => {}
+        }
+        let mut wt_cmd = std::process::Command::new("wt");
+        wt_cmd.arg("-d").arg(dir);
+        if spawn_reaped(wt_cmd).is_ok() {
+            return Ok(());
+        }
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.args(["/C", "start", "", "/D"]).arg(dir).arg("cmd");
+        spawn_reaped(cmd).map_err(|e| format!("Failed to launch terminal: {e}"))?;
+        Ok(())
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if preferred != "system" {
+            let mut cmd = std::process::Command::new(preferred);
+            match preferred {
+                "kitty" => {
+                    cmd.arg("--directory").arg(dir);
+                }
+                "alacritty" => {
+                    cmd.arg("--working-directory").arg(dir);
+                }
+                "wezterm" => {
+                    cmd.args(["start", "--cwd"]).arg(dir);
+                }
+                _ => {
+                    cmd.current_dir(dir);
+                }
+            }
+            spawn_reaped(cmd).map_err(|e| format!("Failed to launch {preferred}: {e}"))?;
+            return Ok(());
+        }
+        if let Ok(term) = std::env::var("TERMINAL") {
+            let t = term.trim();
+            if !t.is_empty() {
+                let mut cmd = std::process::Command::new(t);
+                cmd.current_dir(dir);
+                if spawn_reaped(cmd).is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+        let candidates: &[(&str, &[&str])] = &[
+            ("x-terminal-emulator", &[]),
+            ("gnome-terminal", &[]),
+            ("konsole", &[]),
+            ("alacritty", &[]),
+            ("kitty", &[]),
+            ("wezterm", &["start"]),
+            ("xterm", &[]),
+        ];
+        for (bin, args) in candidates {
+            let mut cmd = std::process::Command::new(bin);
+            cmd.args(*args).current_dir(dir);
+            if spawn_reaped(cmd).is_ok() {
+                return Ok(());
+            }
+        }
+        Err("No supported terminal emulator found on PATH".into())
+    }
+}
+
+#[tauri::command]
+fn open_in_terminal(state: State<'_, AppState>, path: String) -> Result<(), String> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
         return Err("Path is empty".into());
@@ -1224,57 +1674,62 @@ fn open_in_terminal(path: String) -> Result<(), String> {
     } else {
         canonical
     };
+    let preferred = configured_external_terminal(&state);
+    launch_external_terminal_at(&dir, &preferred)
+}
 
-    #[cfg(target_os = "macos")]
-    {
-        let mut cmd = std::process::Command::new("open");
-        cmd.arg("-a").arg("Terminal").arg(&dir);
-        spawn_reaped(cmd).map_err(|e| format!("Failed to launch Terminal: {e}"))?;
-        Ok(())
-    }
+#[tauri::command]
+fn terminal_spawn(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    project_id: String,
+    cwd: String,
+    cols: u16,
+    rows: u16,
+) -> Result<TerminalSessionInfo, String> {
+    state.terminal_manager.spawn(app, project_id, cwd, cols, rows)
+}
 
-    #[cfg(target_os = "windows")]
-    {
-        let mut wt_cmd = std::process::Command::new("wt");
-        wt_cmd.arg("-d").arg(&dir);
-        if spawn_reaped(wt_cmd).is_ok() {
-            return Ok(());
-        }
-        let mut cmd = std::process::Command::new("cmd");
-        cmd.args(["/C", "start", "", "/D"]).arg(&dir).arg("cmd");
-        spawn_reaped(cmd).map_err(|e| format!("Failed to launch terminal: {e}"))?;
-        Ok(())
-    }
+#[tauri::command]
+fn terminal_write(
+    state: State<'_, AppState>,
+    id: String,
+    data_b64: String,
+) -> Result<(), String> {
+    state.terminal_manager.write(&id, &data_b64)
+}
 
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        if let Ok(term) = std::env::var("TERMINAL") {
-            let t = term.trim();
-            if !t.is_empty() {
-                let mut cmd = std::process::Command::new(t);
-                cmd.current_dir(&dir);
-                if spawn_reaped(cmd).is_ok() {
-                    return Ok(());
-                }
-            }
-        }
-        let candidates: &[(&str, &[&str])] = &[
-            ("x-terminal-emulator", &[]),
-            ("gnome-terminal", &[]),
-            ("konsole", &[]),
-            ("alacritty", &[]),
-            ("kitty", &[]),
-            ("xterm", &[]),
-        ];
-        for (bin, args) in candidates {
-            let mut cmd = std::process::Command::new(bin);
-            cmd.args(*args).current_dir(&dir);
-            if spawn_reaped(cmd).is_ok() {
-                return Ok(());
-            }
-        }
-        Err("No supported terminal emulator found on PATH".into())
-    }
+#[tauri::command]
+fn terminal_resize(
+    state: State<'_, AppState>,
+    id: String,
+    cols: u16,
+    rows: u16,
+) -> Result<(), String> {
+    state.terminal_manager.resize(&id, cols, rows)
+}
+
+#[tauri::command]
+fn terminal_close(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.terminal_manager.close(&id)
+}
+
+#[tauri::command]
+fn terminal_close_scope(state: State<'_, AppState>, project_id: String) -> Result<usize, String> {
+    state.terminal_manager.close_scope(&project_id)
+}
+
+#[tauri::command]
+fn terminal_list(
+    state: State<'_, AppState>,
+    project_id: Option<String>,
+) -> Result<Vec<TerminalSessionInfo>, String> {
+    state.terminal_manager.list(project_id.as_deref())
+}
+
+#[tauri::command]
+fn terminal_get_scrollback(state: State<'_, AppState>, id: String) -> Result<String, String> {
+    state.terminal_manager.get_scrollback_b64(&id)
 }
 
 #[tauri::command]
@@ -1301,14 +1756,19 @@ fn detect_installed_editors() -> Vec<EditorInfo> {
 }
 
 #[tauri::command]
-fn open_in_editor(editor_id: String, path: String, line: Option<u32>) -> Result<(), String> {
+fn open_in_editor(
+    state: State<'_, AppState>,
+    editor_id: String,
+    path: String,
+    line: Option<u32>,
+) -> Result<(), String> {
     let target = expand_tilde(Path::new(path.trim()));
     if !target.exists() {
         return Err(format!("Path does not exist: {}", target.display()));
     }
     match editor_id.as_str() {
         "file_manager" => return open_in_file_manager(target.to_string_lossy().to_string()),
-        "terminal" => return open_in_terminal(target.to_string_lossy().to_string()),
+        "terminal" => return open_in_terminal(state, target.to_string_lossy().to_string()),
         _ => {}
     }
 
@@ -1632,6 +2092,92 @@ async fn submit_pr_review_cmd(
     .map_err(|e| e.to_string())?
 }
 
+#[cfg(target_os = "macos")]
+fn build_macos_menu(app: &tauri::App) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
+
+    let app_name = app.package_info().name.clone();
+    let app_menu = Submenu::with_items(
+        app,
+        &app_name,
+        true,
+        &[
+            &PredefinedMenuItem::about(app, None, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::services(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::hide(app, None)?,
+            &PredefinedMenuItem::hide_others(app, None)?,
+            &PredefinedMenuItem::show_all(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::quit(app, None)?,
+        ],
+    )?;
+
+    let new_tab = MenuItem::with_id(app, "workspace-new-tab", "New Tab", true, Some("Cmd+T"))?;
+    let close_tab = MenuItem::with_id(
+        app,
+        "workspace-close-tab",
+        "Close Tab",
+        true,
+        Some("Cmd+W"),
+    )?;
+    let close_window = MenuItem::with_id(
+        app,
+        "app-close-window",
+        "Close Window",
+        true,
+        Some("Cmd+Shift+W"),
+    )?;
+    let file_menu = Submenu::with_items(
+        app,
+        "File",
+        true,
+        &[
+            &new_tab,
+            &close_tab,
+            &PredefinedMenuItem::separator(app)?,
+            &close_window,
+        ],
+    )?;
+
+    let edit_menu = Submenu::with_items(
+        app,
+        "Edit",
+        true,
+        &[
+            &PredefinedMenuItem::undo(app, None)?,
+            &PredefinedMenuItem::redo(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::cut(app, None)?,
+            &PredefinedMenuItem::copy(app, None)?,
+            &PredefinedMenuItem::paste(app, None)?,
+            &PredefinedMenuItem::select_all(app, None)?,
+        ],
+    )?;
+
+    let view_menu = Submenu::with_items(
+        app,
+        "View",
+        true,
+        &[&PredefinedMenuItem::fullscreen(app, None)?],
+    )?;
+
+    let window_menu = Submenu::with_items(
+        app,
+        "Window",
+        true,
+        &[
+            &PredefinedMenuItem::minimize(app, None)?,
+            &PredefinedMenuItem::maximize(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::fullscreen(app, None)?,
+        ],
+    )?;
+
+    Menu::with_items(app, &[&app_menu, &file_menu, &edit_menu, &view_menu, &window_menu])
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let settings = load_app_settings();
@@ -1642,8 +2188,15 @@ pub fn run() {
             settings: Mutex::new(settings),
             hub: Arc::clone(&hub),
             keep_awake: KeepAwakeManager::new(),
+            terminal_manager: TerminalManager::new(),
         })
         .setup(move |app| {
+            #[cfg(target_os = "macos")]
+            {
+                if let Ok(menu) = build_macos_menu(app) {
+                    let _ = app.set_menu(menu);
+                }
+            }
             let handle = app.handle().clone();
             let state = app.state::<AppState>();
             state.hub.set_event_callback(Arc::new(move |payload| {
@@ -1662,6 +2215,20 @@ pub fn run() {
                 }
             });
             Ok(())
+        })
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "workspace-new-tab" => {
+                let _ = app.emit("helena://workspace-shortcut", "new-tab");
+            }
+            "workspace-close-tab" => {
+                let _ = app.emit("helena://workspace-shortcut", "close-tab");
+            }
+            "app-close-window" => {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.close();
+                }
+            }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             get_app_settings,
@@ -1718,10 +2285,15 @@ pub fn run() {
             add_pr_issue_comment_cmd,
             submit_pr_review_cmd,
             check_copilot_status,
+            get_copilot_accounts,
+            switch_copilot_account,
+            set_project_copilot_account,
+            open_copilot_login_terminal,
             agent_get_session,
             agent_list_status_badges,
             agent_start_session,
             agent_stop_session,
+            agent_close_tab_session,
             agent_send_prompt,
             agent_cancel_turn,
             agent_respond_permission,
@@ -1735,6 +2307,14 @@ pub fn run() {
             agent_clear_session_cache,
             open_in_file_manager,
             open_in_terminal,
+            detect_installed_terminals,
+            terminal_spawn,
+            terminal_write,
+            terminal_resize,
+            terminal_close,
+            terminal_close_scope,
+            terminal_list,
+            terminal_get_scrollback,
             detect_installed_editors,
             open_in_editor,
             open_external_url,
@@ -1753,6 +2333,7 @@ pub fn run() {
         if let RunEvent::Exit = event {
             if let Some(state) = app_handle.try_state::<AppState>() {
                 state.keep_awake.disable();
+                state.terminal_manager.close_all();
                 state.hub.shutdown_all();
             }
         }

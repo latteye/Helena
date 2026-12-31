@@ -53,19 +53,35 @@ impl ActiveProcess {
         }
     }
 
-    pub(super) fn call(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
-        self.call_with_activity(method, params, timeout, timeout)
+    fn has_pending_server_requests(&self) -> bool {
+        self.pending_server_requests
+            .lock()
+            .map(|m| !m.is_empty())
+            .unwrap_or(false)
     }
 
-    /// Wait for a JSON-RPC response, allowing long-running streaming RPCs (such as
-    /// `session/load` replaying large histories) to continue as long as stdout stays
-    /// active within `idle_timeout`, bounded overall by `max_total_timeout`.
+    pub(super) fn call(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
+        self.call_with_activity(method, params, Some(timeout), Some(timeout))
+    }
+
+    /// Wait for a JSON-RPC response.
+    ///
+    /// - `idle_timeout`: optional cap on silence between stdout updates. Paused
+    ///   while the agent is waiting for user input on a server request (e.g.
+    ///   `session/request_permission`).
+    /// - `max_total_timeout`: optional hard wall-clock ceiling for bounded
+    ///   control RPCs (`session/new`, `session/load`, etc.).
+    ///
+    /// Pass `(None, None)` for interactive `session/prompt` turns, matching ACP
+    /// v1 semantics where a single prompt turn can run indefinitely across tool
+    /// calls and sub-agents until completion, explicit `session/cancel`, or
+    /// child process exit.
     pub(super) fn call_with_activity(
         &self,
         method: &str,
         params: Value,
-        idle_timeout: Duration,
-        max_total_timeout: Duration,
+        idle_timeout: Option<Duration>,
+        max_total_timeout: Option<Duration>,
     ) -> Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
@@ -124,16 +140,25 @@ impl ActiveProcess {
                             "ACP process exited while waiting for '{method}'{extra}"
                         )));
                     }
+                    let awaiting_user = self.has_pending_server_requests();
+                    if awaiting_user {
+                        self.last_activity_ms.store(now_ms(), Ordering::Relaxed);
+                    }
                     let last_ms = self.last_activity_ms.load(Ordering::Relaxed);
                     let idle = Duration::from_millis(now_ms().saturating_sub(last_ms));
                     let total = started.elapsed();
-                    if idle >= idle_timeout || total >= max_total_timeout {
+                    let idle_exceeded = !awaiting_user && idle_timeout.is_some_and(|t| idle >= t);
+                    let total_exceeded = max_total_timeout.is_some_and(|t| total >= t);
+                    if idle_exceeded || total_exceeded {
                         if let Ok(mut map) = self.pending_rpc.lock() {
                             map.remove(&id);
                         }
                         let extra = self.stderr_suffix();
-                        let reason = if total >= max_total_timeout && idle < idle_timeout {
-                            format!("exceeded max wait of {}s", max_total_timeout.as_secs())
+                        let reason = if total_exceeded && !idle_exceeded {
+                            format!(
+                                "exceeded max wait of {}s",
+                                max_total_timeout.unwrap_or_default().as_secs()
+                            )
                         } else {
                             format!("timed out after {}s of inactivity", idle.as_secs())
                         };
@@ -165,6 +190,7 @@ impl ActiveProcess {
                 HelenaError::NotFound(format!("Permission request '{request_id}' already resolved"))
             })?
         };
+        self.last_activity_ms.store(now_ms(), Ordering::Relaxed);
         let resp = json!({
             "jsonrpc": "2.0",
             "id": rpc_id,
@@ -336,6 +362,141 @@ pub fn check_copilot_binary_status() -> CopilotBinaryStatus {
         found: true,
         binary_path: Some(bin.to_string_lossy().to_string()),
         version,
+    }
+}
+
+pub(super) fn is_rpc_timeout_error(res: &Result<Value>) -> bool {
+    match res {
+        Err(HelenaError::Acp(msg)) => {
+            msg.contains("timed out after ") || msg.contains("exceeded max wait of ")
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Stdio;
+    use std::thread;
+
+    fn spawn_sink_process() -> Arc<ActiveProcess> {
+        let mut cmd = if cfg!(windows) {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "findstr /V \"__helena_never__\""]);
+            c
+        } else {
+            Command::new("cat")
+        };
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn dummy stdin sink");
+        let stdin = child.stdin.take().expect("stdin piped");
+        Arc::new(ActiveProcess {
+            child: Mutex::new(child),
+            stdin: Mutex::new(stdin),
+            next_id: AtomicU64::new(1),
+            pending_rpc: Mutex::new(HashMap::new()),
+            pending_server_requests: Mutex::new(HashMap::new()),
+            stderr_tail: Arc::new(Mutex::new(VecDeque::new())),
+            alive: Arc::new(AtomicBool::new(true)),
+            last_activity_ms: Arc::new(AtomicU64::new(now_ms())),
+        })
+    }
+
+    #[test]
+    fn unbounded_prompt_waits_for_completion_and_detects_process_exit() {
+        let proc_ref = spawn_sink_process();
+        let responder = Arc::clone(&proc_ref);
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(350));
+            let tx = responder
+                .pending_rpc
+                .lock()
+                .unwrap()
+                .remove(&1)
+                .expect("pending rpc 1");
+            tx.send(JsonRpcResponse {
+                result: Some(json!({ "stopReason": "end_turn" })),
+                error: None,
+            })
+            .unwrap();
+        });
+
+        let res = proc_ref
+            .call_with_activity("session/prompt", json!({}), None, None)
+            .expect("unbounded call succeeds");
+        assert_eq!(res["stopReason"], "end_turn");
+        handle.join().unwrap();
+
+        // When the process exits mid-wait, an unbounded call must abort promptly.
+        let killer = Arc::clone(&proc_ref);
+        let kill_handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(120));
+            killer.kill();
+        });
+        let err = proc_ref
+            .call_with_activity("session/prompt", json!({}), None, None)
+            .expect_err("exited process aborts wait");
+        kill_handle.join().unwrap();
+        assert!(!is_rpc_timeout_error(&Err(err)));
+    }
+
+    #[test]
+    fn idle_timeout_pauses_while_waiting_for_permission_approval() {
+        let proc_ref = spawn_sink_process();
+        proc_ref
+            .pending_server_requests
+            .lock()
+            .unwrap()
+            .insert("perm-1".into(), json!(99));
+
+        let responder = Arc::clone(&proc_ref);
+        let handle = thread::spawn(move || {
+            // Sleep longer than the 200ms idle timeout while perm-1 is pending.
+            thread::sleep(Duration::from_millis(450));
+            responder
+                .respond_to_server_request(
+                    "perm-1",
+                    json!({ "outcome": { "outcome": "selected", "optionId": "allow" } }),
+                )
+                .unwrap();
+            thread::sleep(Duration::from_millis(60));
+            let tx = responder
+                .pending_rpc
+                .lock()
+                .unwrap()
+                .remove(&1)
+                .expect("pending rpc 1");
+            tx.send(JsonRpcResponse {
+                result: Some(json!({ "stopReason": "end_turn" })),
+                error: None,
+            })
+            .unwrap();
+        });
+
+        let res = proc_ref
+            .call_with_activity(
+                "session/prompt",
+                json!({}),
+                Some(Duration::from_millis(200)),
+                None,
+            )
+            .expect("idle timer should pause while awaiting permission");
+        assert_eq!(res["stopReason"], "end_turn");
+        handle.join().unwrap();
+        proc_ref.kill();
+    }
+
+    #[test]
+    fn bounded_control_rpc_still_times_out() {
+        let proc_ref = spawn_sink_process();
+        let res = proc_ref.call("session/list", json!({}), Duration::from_millis(120));
+        assert!(is_rpc_timeout_error(&res));
+        proc_ref.kill();
     }
 }
 

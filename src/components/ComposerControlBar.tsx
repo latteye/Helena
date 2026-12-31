@@ -18,15 +18,22 @@ import {
   Slash,
   SlidersHorizontal,
   Sparkles,
+  User,
   Wrench,
   X,
 } from "lucide-react";
 import type { I18nStrings } from "../i18n";
 import type {
   AgentSessionSnapshot,
+  CopilotAccountRef,
   CopilotAccountUsage,
+  CopilotAccountsState,
   SessionConfigOption,
 } from "../types";
+import {
+  accountRefKey,
+  formatAccountHostBadge,
+} from "./CopilotAccountSwitcher";
 import {
   findConfigOption,
   type ParsedMcpServer,
@@ -46,6 +53,13 @@ interface Props {
   accountUsageLoading: boolean;
   accountUsageError: string | null;
   onRefreshAccountUsage: () => Promise<void> | void;
+  copilotAccounts?: CopilotAccountsState | null;
+  projectAccount?: CopilotAccountRef | null;
+  copilotAccountSwitching?: boolean;
+  onSwitchGlobalAccount?: (login: string, host: string) => Promise<void>;
+  onSetProjectAccount?: (account: CopilotAccountRef | null) => Promise<void>;
+  onRefreshCopilotAccounts?: () => Promise<void>;
+  onOpenCopilotLogin?: () => Promise<void>;
   onConfigChange: (configId: string, value: string) => Promise<void> | void;
   onRunSilentCommand: (command: string) => Promise<string>;
   onSendPrompt: (text: string) => void;
@@ -114,6 +128,13 @@ export const ComposerControlBar: React.FC<Props> = ({
   accountUsageLoading,
   accountUsageError,
   onRefreshAccountUsage,
+  copilotAccounts = null,
+  projectAccount = null,
+  copilotAccountSwitching = false,
+  onSwitchGlobalAccount,
+  onSetProjectAccount,
+  onRefreshCopilotAccounts,
+  onOpenCopilotLogin,
   onConfigChange,
   onRunSilentCommand,
   onSendPrompt,
@@ -698,7 +719,12 @@ export const ComposerControlBar: React.FC<Props> = ({
                   <button
                     type="button"
                     disabled={accountUsageLoading}
-                    onClick={() => void onRefreshAccountUsage()}
+                    onClick={() => {
+                      void onRefreshAccountUsage();
+                      if (onRefreshCopilotAccounts) {
+                        void onRefreshCopilotAccounts();
+                      }
+                    }}
                     className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-200 hover:bg-slate-700 disabled:opacity-40 cursor-pointer"
                   >
                     <RefreshCw
@@ -707,6 +733,122 @@ export const ComposerControlBar: React.FC<Props> = ({
                     {t.ctrlRefresh}
                   </button>
                 </div>
+
+                {/* Quick Account Switcher (Project binding + Global account) */}
+                {copilotAccounts &&
+                  (copilotAccounts.accounts.length > 0 || projectAccount) &&
+                  (onSetProjectAccount || onSwitchGlobalAccount) && (
+                    <div className="mt-2 rounded-md border border-slate-800/90 bg-slate-900/70 p-2 space-y-1.5">
+                      {onSetProjectAccount && (
+                        <div className="flex items-center justify-between gap-2 text-[10px]">
+                          <span className="inline-flex items-center gap-1 text-slate-400 shrink-0">
+                            <User className="h-3 w-3 text-indigo-400" />
+                            <span>{t.copilotAccountSwitchProject}</span>
+                          </span>
+                          <select
+                            disabled={copilotAccountSwitching}
+                            value={
+                              projectAccount ? accountRefKey(projectAccount) : "__global__"
+                            }
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              if (val === "__global__") {
+                                void onSetProjectAccount(null);
+                                return;
+                              }
+                              const picked = copilotAccounts.accounts.find(
+                                (a) => accountRefKey(a) === val,
+                              );
+                              if (picked) {
+                                void onSetProjectAccount({
+                                  login: picked.login,
+                                  host: picked.host,
+                                });
+                              }
+                            }}
+                            className="min-w-0 max-w-[190px] truncate rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-[10px] font-mono text-slate-200 focus:border-indigo-500 focus:outline-none disabled:opacity-50"
+                          >
+                            <option value="__global__">
+                              {t.copilotAccountProjectFollowsGlobalShort}
+                              {copilotAccounts.active
+                                ? ` (@${copilotAccounts.active.login})`
+                                : ""}
+                            </option>
+                            {copilotAccounts.accounts.map((acc) => {
+                              const hostBadge = formatAccountHostBadge(acc.host);
+                              return (
+                                <option
+                                  key={accountRefKey(acc)}
+                                  value={accountRefKey(acc)}
+                                >
+                                  @{acc.login}
+                                  {hostBadge ? ` (${hostBadge})` : ""}
+                                </option>
+                              );
+                            })}
+                            {projectAccount &&
+                              !copilotAccounts.accounts.some(
+                                (a) => accountRefKey(a) === accountRefKey(projectAccount),
+                              ) && (
+                                <option value={accountRefKey(projectAccount)}>
+                                  @{projectAccount.login}{" "}
+                                  {t.copilotAccountMissingSuffix}
+                                </option>
+                              )}
+                          </select>
+                        </div>
+                      )}
+                      {onSwitchGlobalAccount && copilotAccounts.accounts.length > 1 && (
+                        <div className="flex items-center justify-between gap-2 text-[10px]">
+                          <span className="text-slate-400 shrink-0">
+                            {t.copilotAccountSwitchGlobal}
+                          </span>
+                          <select
+                            disabled={copilotAccountSwitching}
+                            value={
+                              copilotAccounts.active
+                                ? accountRefKey(copilotAccounts.active)
+                                : ""
+                            }
+                            onChange={(e) => {
+                              const picked = copilotAccounts.accounts.find(
+                                (a) => accountRefKey(a) === e.target.value,
+                              );
+                              if (picked) {
+                                void onSwitchGlobalAccount(
+                                  picked.login,
+                                  picked.host,
+                                );
+                              }
+                            }}
+                            className="min-w-0 max-w-[190px] truncate rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-[10px] font-mono text-slate-200 focus:border-indigo-500 focus:outline-none disabled:opacity-50"
+                          >
+                            {copilotAccounts.accounts.map((acc) => {
+                              const hostBadge = formatAccountHostBadge(acc.host);
+                              return (
+                                <option
+                                  key={accountRefKey(acc)}
+                                  value={accountRefKey(acc)}
+                                >
+                                  @{acc.login}
+                                  {hostBadge ? ` (${hostBadge})` : ""}
+                                </option>
+                              );
+                            })}
+                          </select>
+                        </div>
+                      )}
+                      {onOpenCopilotLogin && copilotAccounts.accounts.length < 2 && (
+                        <button
+                          type="button"
+                          onClick={() => void onOpenCopilotLogin()}
+                          className="w-full text-left text-[10px] text-indigo-300 hover:text-indigo-200 underline-offset-2 hover:underline cursor-pointer"
+                        >
+                          + {t.copilotAccountAddBtn}
+                        </button>
+                      )}
+                    </div>
+                  )}
 
                 {accountUsageLoading && !accountUsage && (
                   <div className="mt-2 flex items-center gap-2 py-2 text-[11px] text-slate-400">

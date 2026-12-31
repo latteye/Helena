@@ -656,6 +656,7 @@ pub fn adopt_existing_workspace(
         global_instructions: bound_globals,
         repos: bound_repos,
         sync_mode: req.sync_mode,
+        copilot_account: None,
     })?;
 
     // Step 5: Import selected Project-level instructions into `projects/<id>/instructions/`.

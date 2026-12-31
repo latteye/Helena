@@ -17,6 +17,38 @@ export interface AppSettings {
   auto_keep_awake: boolean;
   github_pr_status: boolean;
   github_pr_review_poll_minutes: number;
+  external_terminal?: string;
+}
+
+export interface TerminalOption {
+  id: string;
+  name: string;
+  available: boolean;
+  is_default: boolean;
+}
+
+export interface TerminalDetectionResult {
+  os: string;
+  options: TerminalOption[];
+}
+
+export interface TerminalSessionInfo {
+  id: string;
+  project_id: string;
+  cwd: string;
+  title: string;
+  alive: boolean;
+  exit_code?: number | null;
+}
+
+export interface TerminalOutputEvent {
+  id: string;
+  data_b64: string;
+}
+
+export interface TerminalExitEvent {
+  id: string;
+  exit_code?: number | null;
 }
 
 export interface EditorInfo {
@@ -129,6 +161,11 @@ export interface McpBatchImportReport {
   failed: string[];
 }
 
+export interface CopilotAccountRef {
+  login: string;
+  host: string;
+}
+
 export interface ProjectProfile {
   id: string;
   name: string;
@@ -141,6 +178,7 @@ export interface ProjectProfile {
   global_instructions: string[];
   repos: ProjectRepoBinding[];
   sync_mode?: SyncMode | null;
+  copilot_account?: CopilotAccountRef | null;
 }
 
 export interface LibrarySnapshot {
@@ -708,6 +746,26 @@ export interface CopilotAccountUsage {
   fetched_at_ms: number;
 }
 
+export interface CopilotAccountEntry {
+  login: string;
+  host: string;
+  kind?: string | null;
+  is_active: boolean;
+}
+
+export interface CopilotAccountsState {
+  accounts: CopilotAccountEntry[];
+  active?: CopilotAccountRef | null;
+  env_override_var?: string | null;
+  config_path: string;
+}
+
+export interface CopilotAccountSwitchResult {
+  state: CopilotAccountsState;
+  restarted_projects: string[];
+  skipped_busy_projects: string[];
+}
+
 export interface ToolCallEntry {
   tool_call_id: string;
   title: string;
@@ -832,6 +890,7 @@ export interface AgentSessionSnapshot {
   status: AgentRunStatus;
   agent_name: string;
   agent_version: string;
+  active_account?: CopilotAccountRef | null;
   steering_supported: boolean;
   config_options: SessionConfigOption[];
   available_commands: AvailableCommand[];

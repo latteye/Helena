@@ -1,3 +1,4 @@
+mod accounts;
 mod history;
 mod peer_bridge;
 mod process;
@@ -5,12 +6,19 @@ mod protocol;
 mod quota;
 mod types;
 
+pub use accounts::{
+    account_cache_key, accounts_match, list_copilot_accounts, normalize_copilot_host,
+    set_active_copilot_account,
+};
 pub use process::{check_copilot_binary_status, resolve_copilot_binary};
 pub use quota::fetch_copilot_account_usage;
 pub use types::*;
 
+use self::accounts::resolve_copilot_api_auth_for;
 use self::peer_bridge::generate_bridge_secret;
-use self::process::{build_copilot_command, build_enriched_path, ActiveProcess};
+use self::process::{
+    build_copilot_command, build_enriched_path, is_rpc_timeout_error, ActiveProcess,
+};
 use self::protocol::{
     build_acp_prompt_blocks, finish_streaming_assistant, parse_config_options, push_timeline_item,
 };
@@ -18,6 +26,7 @@ use self::types::{
     next_item_id, now_ms, PersistedSessionCache, MAX_CACHED_TIMELINE_ITEMS,
 };
 use crate::error::{HelenaError, Result};
+use crate::model::CopilotAccountRef;
 use crate::store::{expand_tilde, HelenaStore};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -28,6 +37,50 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::thread;
 use std::time::Duration;
+
+const SESSION_TAB_SEP: &str = "::";
+
+/// Extracts the owning project ID from a session key.
+/// Primary tabs use `project_id`; additional workspace tabs use `project_id::tab_id`.
+pub fn base_project_id(session_key: &str) -> &str {
+    session_key
+        .split_once(SESSION_TAB_SEP)
+        .map(|(proj, _)| proj)
+        .unwrap_or(session_key)
+}
+
+/// Splits a session key into `(project_id, Option<tab_id>)`.
+pub fn parse_session_key(session_key: &str) -> (&str, Option<&str>) {
+    match session_key.split_once(SESSION_TAB_SEP) {
+        Some((proj, tab)) if !proj.is_empty() && !tab.is_empty() => (proj, Some(tab)),
+        _ => (session_key, None),
+    }
+}
+
+fn sanitize_cache_segment(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+    {
+        return None;
+    }
+    Some(
+        trimmed
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect(),
+    )
+}
 
 struct ProjectSessionEntry {
     snapshot: AgentSessionSnapshot,
@@ -42,7 +95,7 @@ type EventCallback = Arc<dyn Fn(AgentEventPayload) + Send + Sync>;
 pub struct AgentHub {
     library_path: Mutex<PathBuf>,
     sessions: Mutex<HashMap<String, ProjectSessionEntry>>,
-    cached_config_options: Mutex<Vec<SessionConfigOption>>,
+    cached_config_options: Mutex<HashMap<String, Vec<SessionConfigOption>>>,
     next_generation: AtomicU64,
     peer_hop_depth: Mutex<HashMap<String, u8>>,
     pub(super) event_callback: Mutex<Option<EventCallback>>,
@@ -59,7 +112,7 @@ impl AgentHub {
         let hub = Arc::new(Self {
             library_path: Mutex::new(library_path),
             sessions: Mutex::new(HashMap::new()),
-            cached_config_options: Mutex::new(Vec::new()),
+            cached_config_options: Mutex::new(HashMap::new()),
             next_generation: AtomicU64::new(1),
             peer_hop_depth: Mutex::new(HashMap::new()),
             event_callback: Mutex::new(None),
@@ -122,6 +175,7 @@ impl AgentHub {
             status: AgentRunStatus::Stopped,
             agent_name: "GitHub Copilot".to_string(),
             agent_version: String::new(),
+            active_account: None,
             steering_supported: false,
             config_options: Vec::new(),
             available_commands: Vec::new(),
@@ -137,29 +191,18 @@ impl AgentHub {
         }
     }
 
-    fn session_cache_path(&self, project_id: &str) -> Option<PathBuf> {
-        let trimmed = project_id.trim();
-        if trimmed.is_empty()
-            || trimmed == "."
-            || trimmed == ".."
-            || trimmed.contains('/')
-            || trimmed.contains('\\')
-            || trimmed.contains('\0')
-        {
-            return None;
-        }
-        let safe: String = trimmed
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
+    fn session_cache_path(&self, session_key: &str) -> Option<PathBuf> {
+        let (proj_raw, tab_opt) = parse_session_key(session_key);
+        let safe_proj = sanitize_cache_segment(proj_raw)?;
+        let file_name = match tab_opt {
+            Some(tab_raw) => {
+                let safe_tab = sanitize_cache_segment(tab_raw)?;
+                format!("{safe_proj}--tab--{safe_tab}.json")
+            }
+            None => format!("{safe_proj}.json"),
+        };
         let lib = self.library_path.lock().ok()?.clone();
-        Some(lib.join("sessions").join(format!("{safe}.json")))
+        Some(lib.join("sessions").join(file_name))
     }
 
     fn load_session_cache(&self, project_id: &str) -> Option<PersistedSessionCache> {
@@ -211,18 +254,32 @@ impl AgentHub {
         }
     }
 
-    fn config_options_cache_path(&self) -> Option<PathBuf> {
+    fn config_options_cache_path(&self, account: Option<&CopilotAccountRef>) -> Option<PathBuf> {
         let lib = self.library_path.lock().ok()?.clone();
-        Some(lib.join("sessions").join("_default_config_options.json"))
+        let key = account_cache_key(account);
+        if key == "default" {
+            Some(lib.join("sessions").join("_default_config_options.json"))
+        } else {
+            Some(
+                lib.join("sessions")
+                    .join(format!("_config_options_{key}.json")),
+            )
+        }
     }
 
-    fn load_cached_config_options(&self) -> Vec<SessionConfigOption> {
+    fn load_cached_config_options(
+        &self,
+        account: Option<&CopilotAccountRef>,
+    ) -> Vec<SessionConfigOption> {
+        let key = account_cache_key(account);
         if let Ok(guard) = self.cached_config_options.lock() {
-            if !guard.is_empty() {
-                return guard.clone();
+            if let Some(opts) = guard.get(&key) {
+                if !opts.is_empty() {
+                    return opts.clone();
+                }
             }
         }
-        let Some(path) = self.config_options_cache_path() else {
+        let Some(path) = self.config_options_cache_path(account) else {
             return Vec::new();
         };
         let Ok(raw) = std::fs::read_to_string(&path) else {
@@ -233,20 +290,25 @@ impl AgentHub {
         };
         if !opts.is_empty() {
             if let Ok(mut guard) = self.cached_config_options.lock() {
-                *guard = opts.clone();
+                guard.insert(key, opts.clone());
             }
         }
         opts
     }
 
-    pub(super) fn save_cached_config_options(&self, opts: &[SessionConfigOption]) {
+    pub(super) fn save_cached_config_options(
+        &self,
+        account: Option<&CopilotAccountRef>,
+        opts: &[SessionConfigOption],
+    ) {
         if opts.is_empty() {
             return;
         }
+        let key = account_cache_key(account);
         if let Ok(mut guard) = self.cached_config_options.lock() {
-            *guard = opts.to_vec();
+            guard.insert(key, opts.to_vec());
         }
-        let Some(path) = self.config_options_cache_path() else {
+        let Some(path) = self.config_options_cache_path(account) else {
             return;
         };
         if let Some(parent) = path.parent() {
@@ -282,7 +344,7 @@ impl AgentHub {
                 let cwd = self
                     .open_store()
                     .ok()
-                    .and_then(|s| s.get_project(project_id).ok())
+                    .and_then(|s| s.get_project(base_project_id(project_id)).ok())
                     .and_then(|p| p.workspace_path)
                     .unwrap_or_default();
                 Self::default_snapshot(project_id, &cwd)
@@ -301,7 +363,7 @@ impl AgentHub {
         let cwd = self
             .open_store()
             .ok()
-            .and_then(|s| s.get_project(project_id).ok())
+            .and_then(|s| s.get_project(base_project_id(project_id)).ok())
             .and_then(|p| p.workspace_path)
             .unwrap_or_default();
         let mut snap = Self::default_snapshot(project_id, &cwd);
@@ -347,7 +409,8 @@ impl AgentHub {
         resume_session_id: Option<&str>,
     ) -> Result<AgentSessionSnapshot> {
         let store = self.open_store()?;
-        let project = store.get_project(project_id)?;
+        let base_pid = base_project_id(project_id);
+        let project = store.get_project(base_pid)?;
         let cwd = project
             .workspace_path
             .clone()
@@ -372,6 +435,9 @@ impl AgentHub {
                     .into(),
             )
         })?;
+
+        let project_account_override = project.copilot_account.clone();
+        let effective_account = self.resolve_effective_account(project_account_override.as_ref());
 
         // Reserve a generation slot atomically and extract any previous process so we NEVER
         // kill/wait while holding `self.sessions` and never spawn two processes concurrently.
@@ -406,6 +472,7 @@ impl AgentHub {
                 };
             let mut starting = Self::default_snapshot(project_id, &cwd);
             starting.status = AgentRunStatus::Starting;
+            starting.active_account = effective_account.clone();
             starting.last_session_id = prev_last_sid;
             starting.peer_policy = prev_policy;
             starting.peer_inbox = prev_inbox;
@@ -435,6 +502,13 @@ impl AgentHub {
 
         if let Some(enriched_path) = build_enriched_path() {
             cmd.env("PATH", enriched_path);
+        }
+
+        if let Err(e) =
+            self.apply_account_env_to_command(&mut cmd, project_account_override.as_ref())
+        {
+            self.mark_error_for_gen(project_id, my_gen, e.to_string());
+            return Err(e);
         }
 
         let mut child = cmd.spawn().map_err(|e| {
@@ -574,7 +648,7 @@ impl AgentHub {
 
         // 2. session/new OR session/load (with embedded Helena Peer Bridge MCP!)
         let mut mcp_servers = Vec::new();
-        if let Some(url) = self.peer_bridge_url_for(project_id) {
+        if let Some(url) = self.peer_bridge_url_for(base_pid) {
             mcp_servers.push(json!({
                 "type": "http",
                 "name": "helena-peers",
@@ -599,8 +673,8 @@ impl AgentHub {
                     "cwd": cwd,
                     "mcpServers": mcp_servers
                 }),
-                Duration::from_secs(60),
-                Duration::from_secs(300),
+                Some(Duration::from_secs(60)),
+                Some(Duration::from_secs(300)),
             )
         } else {
             proc_arc.call_with_activity(
@@ -609,8 +683,8 @@ impl AgentHub {
                     "cwd": cwd,
                     "mcpServers": mcp_servers
                 }),
-                Duration::from_secs(60),
-                Duration::from_secs(90),
+                Some(Duration::from_secs(60)),
+                Some(Duration::from_secs(90)),
             )
         }
         .inspect_err(|e| {
@@ -626,7 +700,7 @@ impl AgentHub {
 
         let config_options = parse_config_options(session_res.get("configOptions"));
         if !config_options.is_empty() {
-            self.save_cached_config_options(&config_options);
+            self.save_cached_config_options(effective_account.as_ref(), &config_options);
         }
 
         let snap = {
@@ -656,6 +730,7 @@ impl AgentHub {
             entry.snapshot.status = AgentRunStatus::Idle;
             entry.snapshot.agent_name = agent_name;
             entry.snapshot.agent_version = agent_version;
+            entry.snapshot.active_account = effective_account;
             entry.snapshot.steering_supported = steering_supported;
             if !config_options.is_empty() {
                 entry.snapshot.config_options = config_options;
@@ -713,6 +788,50 @@ impl AgentHub {
         snap
     }
 
+    /// Stop and remove a workspace tab session (used when closing a tab).
+    /// Removes the entry from live sessions so closed tabs no longer appear in
+    /// status badges, and deletes any persisted disk cache for that tab.
+    pub fn close_session_tab(&self, session_key: &str) {
+        let (proc_to_stop, session_id_to_close, snap) = {
+            let mut map = self.lock_sessions();
+            if let Some(mut entry) = map.remove(session_key) {
+                let proc_ref = entry.process.take();
+                let sid = entry.snapshot.session_id.clone();
+                entry.generation = self.next_generation.fetch_add(1, Ordering::SeqCst);
+                entry.replaying_history = false;
+                entry.snapshot.status = AgentRunStatus::Stopped;
+                entry.snapshot.pending_permissions.clear();
+                entry.snapshot.active_tool_title = None;
+                entry.snapshot.turn_started_at_ms = None;
+                entry.snapshot.last_activity_ms = now_ms();
+                finish_streaming_assistant(
+                    &mut entry.snapshot.timeline,
+                    Some("stopped".into()),
+                    None,
+                );
+                (proc_ref, sid, Some(entry.snapshot))
+            } else {
+                (None, None, None)
+            }
+        };
+        if let Some(proc_ref) = proc_to_stop {
+            if let Some(sid) = session_id_to_close {
+                let _ = proc_ref.call(
+                    "session/close",
+                    json!({ "sessionId": sid }),
+                    Duration::from_secs(2),
+                );
+            }
+            proc_ref.kill();
+        }
+        if let Some(path) = self.session_cache_path(session_key) {
+            let _ = std::fs::remove_file(&path);
+        }
+        if let Some(snap) = snap {
+            self.emit_snapshot(snap);
+        }
+    }
+
     pub fn shutdown_all(&self) {
         let (procs, snaps): (Vec<Arc<ActiveProcess>>, Vec<AgentSessionSnapshot>) = {
             if let Ok(mut map) = self.sessions.lock() {
@@ -759,35 +878,324 @@ impl AgentHub {
             Duration::from_secs(15),
         )?;
         let opts = parse_config_options(res.get("configOptions"));
-        if !opts.is_empty() {
-            self.save_cached_config_options(&opts);
-        }
         let snap = {
             let mut map = self.lock_sessions();
             let entry = map
                 .get_mut(project_id)
                 .ok_or_else(|| HelenaError::NotFound(format!("Session for {project_id}")))?;
             if !opts.is_empty() {
-                entry.snapshot.config_options = opts;
+                entry.snapshot.config_options = opts.clone();
             }
             entry.snapshot.last_activity_ms = now_ms();
             entry.snapshot.clone()
         };
+        if !opts.is_empty() {
+            self.save_cached_config_options(snap.active_account.as_ref(), &opts);
+        }
         self.emit_snapshot(snap.clone());
         Ok(snap)
+    }
+
+    fn resolve_project_account_override(&self, project_id: &str) -> Option<CopilotAccountRef> {
+        self.open_store()
+            .ok()
+            .and_then(|store| store.get_project(base_project_id(project_id)).ok())
+            .and_then(|p| p.copilot_account)
+    }
+
+    fn resolve_effective_account(
+        &self,
+        project_override: Option<&CopilotAccountRef>,
+    ) -> Option<CopilotAccountRef> {
+        if let Some(pinned) = project_override {
+            let login = pinned.login.trim();
+            if !login.is_empty() {
+                return Some(CopilotAccountRef {
+                    login: login.to_string(),
+                    host: normalize_copilot_host(&pinned.host),
+                });
+            }
+        }
+        list_copilot_accounts().ok().and_then(|s| s.active)
+    }
+
+    /// Apply per-project Copilot account credentials to a `copilot --acp` subprocess.
+    ///
+    /// When the project follows the global account—or is pinned to the same account as
+    /// `lastLoggedInUser` and no external env token overrides it—we intentionally avoid
+    /// reading macOS Keychain from Helena so `copilot` authenticates natively with its own ACL.
+    fn apply_account_env_to_command(
+        &self,
+        cmd: &mut std::process::Command,
+        project_override: Option<&CopilotAccountRef>,
+    ) -> Result<()> {
+        let Some(pinned) = project_override else {
+            return Ok(());
+        };
+        let login = pinned.login.trim();
+        if login.is_empty() {
+            return Ok(());
+        }
+        let normalized = CopilotAccountRef {
+            login: login.to_string(),
+            host: normalize_copilot_host(&pinned.host),
+        };
+        let accounts_state = list_copilot_accounts().ok();
+        let matches_global = accounts_state
+            .as_ref()
+            .and_then(|s| s.active.as_ref())
+            .map(|a| accounts_match(a, &normalized))
+            .unwrap_or(false);
+        let env_override_active = accounts_state
+            .as_ref()
+            .and_then(|s| s.env_override_var.as_ref())
+            .is_some();
+
+        if matches_global && !env_override_active {
+            return Ok(());
+        }
+
+        let (token, _endpoint, _resolved) = resolve_copilot_api_auth_for(Some(&normalized))?;
+        cmd.env("COPILOT_GITHUB_TOKEN", &token);
+        if normalized.host != "https://github.com" {
+            cmd.env("COPILOT_GH_HOST", &normalized.host);
+        }
+        Ok(())
+    }
+
+    fn stop_session_for_account_switch(&self, project_id: &str) {
+        let (proc_to_stop, session_id_to_close, snap) = {
+            let mut map = self.lock_sessions();
+            let Some(entry) = map.get_mut(project_id) else {
+                return;
+            };
+            let proc_ref = entry.process.take();
+            let sid = entry.snapshot.session_id.clone();
+            if sid.is_some() {
+                entry.snapshot.last_session_id = sid.clone();
+            }
+            entry.generation = self.next_generation.fetch_add(1, Ordering::SeqCst);
+            entry.replaying_history = false;
+            entry.snapshot.status = AgentRunStatus::Stopped;
+            entry.snapshot.active_account = None;
+            entry.snapshot.config_options.clear();
+            entry.snapshot.pending_permissions.clear();
+            entry.snapshot.active_tool_title = None;
+            entry.snapshot.turn_started_at_ms = None;
+            entry.snapshot.last_activity_ms = now_ms();
+            finish_streaming_assistant(
+                &mut entry.snapshot.timeline,
+                Some("account-switched".into()),
+                None,
+            );
+            (proc_ref, sid, entry.snapshot.clone())
+        };
+        if let Some(proc_ref) = proc_to_stop {
+            if let Some(sid) = session_id_to_close {
+                let _ = proc_ref.call(
+                    "session/close",
+                    json!({ "sessionId": sid }),
+                    Duration::from_secs(2),
+                );
+            }
+            proc_ref.kill();
+        }
+        self.save_session_cache(&snap);
+        self.emit_snapshot(snap);
+    }
+
+    /// Classify live sessions affected by a global Copilot account switch.
+    /// Projects pinned to their own `copilot_account` are left completely untouched.
+    fn classify_sessions_for_global_switch(&self) -> (Vec<(String, Option<String>)>, Vec<String>) {
+        let pinned_ids: std::collections::HashSet<String> = self
+            .open_store()
+            .ok()
+            .and_then(|s| s.list_projects().ok())
+            .map(|projects| {
+                projects
+                    .into_iter()
+                    .filter(|p| p.copilot_account.is_some())
+                    .map(|p| p.id)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut to_restart = Vec::new();
+        let mut skipped_busy = Vec::new();
+        let map = self.lock_sessions();
+        for (pid, entry) in map.iter() {
+            if entry.process.is_none() || pinned_ids.contains(base_project_id(pid)) {
+                continue;
+            }
+            match entry.snapshot.status {
+                AgentRunStatus::Working
+                | AgentRunStatus::AwaitingPermission
+                | AgentRunStatus::Starting => {
+                    skipped_busy.push(pid.clone());
+                }
+                AgentRunStatus::Idle | AgentRunStatus::Error | AgentRunStatus::Stopped => {
+                    let resume_sid = entry
+                        .snapshot
+                        .session_id
+                        .clone()
+                        .or_else(|| entry.snapshot.last_session_id.clone());
+                    to_restart.push((pid.clone(), resume_sid));
+                }
+            }
+        }
+        to_restart.sort_by(|a, b| a.0.cmp(&b.0));
+        skipped_busy.sort();
+        (to_restart, skipped_busy)
+    }
+
+    fn restart_project_after_account_switch(
+        self: &Arc<Self>,
+        project_id: String,
+        resume_sid: Option<String>,
+    ) {
+        self.stop_session_for_account_switch(&project_id);
+        let hub = Arc::clone(self);
+        thread::spawn(move || {
+            let res = hub.start_session(&project_id, resume_sid.as_deref());
+            if res.is_err() && resume_sid.is_some() {
+                let _ = hub.start_session(&project_id, None);
+            }
+        });
+    }
+
+    /// Switch the global Copilot CLI active account (`~/.copilot/config.json` `lastLoggedInUser`).
+    /// Idle connected sessions following the global account are restarted automatically;
+    /// busy sessions (in-flight turn / permission prompt) are protected and returned in
+    /// `skipped_busy_projects`; project-pinned sessions are untouched.
+    pub fn switch_global_account(
+        self: &Arc<Self>,
+        target: &CopilotAccountRef,
+    ) -> Result<CopilotAccountSwitchResult> {
+        let state = set_active_copilot_account(target)?;
+        let (to_restart, skipped_busy_projects) = self.classify_sessions_for_global_switch();
+        let mut restarted_projects = Vec::with_capacity(to_restart.len());
+        for (pid, resume_sid) in to_restart {
+            restarted_projects.push(pid.clone());
+            self.restart_project_after_account_switch(pid, resume_sid);
+        }
+        Ok(CopilotAccountSwitchResult {
+            state,
+            restarted_projects,
+            skipped_busy_projects,
+        })
+    }
+
+    /// Bind (or unbind with `None`) a specific Copilot account to a single project.
+    /// Restarts the project's live session if idle and running under a different account;
+    /// leaves busy turns running and reports them in `skipped_busy_projects`.
+    pub fn set_project_account(
+        self: &Arc<Self>,
+        project_id: &str,
+        account: Option<CopilotAccountRef>,
+    ) -> Result<CopilotAccountSwitchResult> {
+        let normalized = match account {
+            Some(acc) => {
+                let login = acc.login.trim();
+                if login.is_empty() {
+                    None
+                } else {
+                    Some(CopilotAccountRef {
+                        login: login.to_string(),
+                        host: normalize_copilot_host(&acc.host),
+                    })
+                }
+            }
+            None => None,
+        };
+
+        let base_pid = base_project_id(project_id);
+        let store = self.open_store()?;
+        let mut project = store.get_project(base_pid)?;
+        project.copilot_account = normalized.clone();
+        store.save_project(project)?;
+
+        let state = list_copilot_accounts()?;
+        let new_effective = normalized.or_else(|| state.active.clone());
+
+        let actions: Vec<(String, bool, Option<String>)> = {
+            let map = self.lock_sessions();
+            let mut list = Vec::new();
+            for (session_key, entry) in map.iter() {
+                if base_project_id(session_key) != base_pid {
+                    continue;
+                }
+                if entry.process.is_none() {
+                    continue;
+                }
+                let same_account = match (&entry.snapshot.active_account, &new_effective) {
+                    (Some(cur), Some(next)) => accounts_match(cur, next),
+                    (None, None) => true,
+                    _ => false,
+                };
+                if same_account {
+                    continue;
+                }
+                match entry.snapshot.status {
+                    AgentRunStatus::Working
+                    | AgentRunStatus::AwaitingPermission
+                    | AgentRunStatus::Starting => {
+                        list.push((session_key.clone(), true, None));
+                    }
+                    AgentRunStatus::Idle | AgentRunStatus::Error | AgentRunStatus::Stopped => {
+                        let resume_sid = entry
+                            .snapshot
+                            .session_id
+                            .clone()
+                            .or_else(|| entry.snapshot.last_session_id.clone());
+                        list.push((session_key.clone(), false, resume_sid));
+                    }
+                }
+            }
+            list.sort_by(|a, b| a.0.cmp(&b.0));
+            list
+        };
+
+        let mut restarted_projects = Vec::new();
+        let mut skipped_busy_projects = Vec::new();
+        for (session_key, is_busy, resume_sid) in actions {
+            if is_busy {
+                skipped_busy_projects.push(session_key);
+            } else {
+                restarted_projects.push(session_key.clone());
+                self.restart_project_after_account_switch(session_key, resume_sid);
+            }
+        }
+
+        Ok(CopilotAccountSwitchResult {
+            state,
+            restarted_projects,
+            skipped_busy_projects,
+        })
+    }
+
+    pub fn fetch_account_usage_for_project(
+        &self,
+        project_id: Option<&str>,
+    ) -> Result<CopilotAccountUsage> {
+        let project_override = project_id.and_then(|pid| self.resolve_project_account_override(pid));
+        fetch_copilot_account_usage(project_override.as_ref())
     }
 
     /// Return available ACP config options (Model, Reasoning Effort, Mode, etc.)
     /// even before a project session has started:
     /// 1. Live session's config_options for `project_id` if non-empty.
-    /// 2. Any other live session's config_options or the on-disk/in-memory cache.
+    /// 2. Any other live session's config_options sharing the same effective Copilot account,
+    ///    or the per-account on-disk/in-memory cache.
     /// 3. One-shot cold ACP probe (`initialize` -> `session/new` -> `session/close`)
-    ///    which populates the cache for instant subsequent opens.
+    ///    which populates the per-account cache for instant subsequent opens.
     pub fn get_config_options(
         &self,
         project_id: &str,
         fallback_cwd: &Path,
     ) -> Result<Vec<SessionConfigOption>> {
+        let project_override = self.resolve_project_account_override(project_id);
+        let effective_account = self.resolve_effective_account(project_override.as_ref());
+
         {
             let map = self.lock_sessions();
             if let Some(entry) = map.get(project_id) {
@@ -796,28 +1204,40 @@ impl AgentHub {
                 }
             }
             for entry in map.values() {
-                if !entry.snapshot.config_options.is_empty() {
+                if entry.snapshot.config_options.is_empty() {
+                    continue;
+                }
+                let account_matches = match (&entry.snapshot.active_account, &effective_account) {
+                    (Some(a), Some(b)) => accounts_match(a, b),
+                    (None, None) => true,
+                    _ => false,
+                };
+                if account_matches {
                     let opts = entry.snapshot.config_options.clone();
                     drop(map);
-                    self.save_cached_config_options(&opts);
+                    self.save_cached_config_options(effective_account.as_ref(), &opts);
                     return Ok(opts);
                 }
             }
         }
 
-        let cached = self.load_cached_config_options();
+        let cached = self.load_cached_config_options(effective_account.as_ref());
         if !cached.is_empty() {
             return Ok(cached);
         }
 
-        let opts = self.probe_config_options_cold(fallback_cwd)?;
+        let opts = self.probe_config_options_cold(fallback_cwd, project_override.as_ref())?;
         if !opts.is_empty() {
-            self.save_cached_config_options(&opts);
+            self.save_cached_config_options(effective_account.as_ref(), &opts);
         }
         Ok(opts)
     }
 
-    fn probe_config_options_cold(&self, cwd: &Path) -> Result<Vec<SessionConfigOption>> {
+    fn probe_config_options_cold(
+        &self,
+        cwd: &Path,
+        project_override: Option<&CopilotAccountRef>,
+    ) -> Result<Vec<SessionConfigOption>> {
         let cwd_path = if cwd.is_dir() {
             cwd.to_path_buf()
         } else {
@@ -839,6 +1259,7 @@ impl AgentHub {
         if let Some(enriched_path) = build_enriched_path() {
             cmd.env("PATH", enriched_path);
         }
+        self.apply_account_env_to_command(&mut cmd, project_override)?;
 
         let mut child = cmd
             .spawn()
@@ -997,6 +1418,10 @@ impl AgentHub {
             }),
             Duration::from_secs(20),
         );
+        if is_rpc_timeout_error(&call_res) && proc_ref.alive.load(Ordering::SeqCst) {
+            proc_ref.cancel_all_server_requests();
+            let _ = proc_ref.notify("session/cancel", json!({ "sessionId": session_id }));
+        }
 
         let captured = {
             let mut map = self.lock_sessions();
@@ -1088,13 +1513,17 @@ impl AgentHub {
         let pid = project_id.to_string();
         let proc_for_finish = Arc::clone(&proc_ref);
         thread::spawn(move || {
-            let res = proc_ref.call(
+            // ACP v1 defines no wall-clock limit on `session/prompt`: a single
+            // prompt turn spans all tool calls, sub-agents, and permission
+            // prompts until completion, user `session/cancel`, or process exit.
+            let res = proc_ref.call_with_activity(
                 "session/prompt",
                 json!({
                     "sessionId": session_id,
                     "prompt": prompt_blocks
                 }),
-                Duration::from_secs(600),
+                None,
+                None,
             );
             hub_clone.finish_prompt_turn(&pid, &proc_for_finish, res);
         });
@@ -1200,14 +1629,19 @@ impl AgentHub {
 
         self.emit_snapshot(snap);
 
-        let res = proc_ref.call(
+        let res = proc_ref.call_with_activity(
             "session/prompt",
             json!({
                 "sessionId": session_id,
                 "prompt": [{ "type": "text", "text": text }]
             }),
-            timeout,
+            Some(timeout),
+            None,
         );
+        if is_rpc_timeout_error(&res) && proc_ref.alive.load(Ordering::SeqCst) {
+            proc_ref.cancel_all_server_requests();
+            let _ = proc_ref.notify("session/cancel", json!({ "sessionId": session_id }));
+        }
         self.finish_prompt_turn(
             project_id,
             &proc_ref,
@@ -1422,6 +1856,7 @@ mod tests {
                 global_instructions: vec![],
                 repos: vec![],
                 sync_mode: None,
+                copilot_account: None,
             })
             .unwrap();
         store
@@ -1437,6 +1872,7 @@ mod tests {
                 global_instructions: vec![],
                 repos: vec![],
                 sync_mode: None,
+                copilot_account: None,
             })
             .unwrap();
 
@@ -1586,12 +2022,116 @@ mod tests {
                 ],
             },
         ];
-        hub.save_cached_config_options(&opts);
+        let account_a = CopilotAccountRef {
+            login: "alice".into(),
+            host: "https://github.com".into(),
+        };
+        let account_b = CopilotAccountRef {
+            login: "bob".into(),
+            host: "https://github.com".into(),
+        };
+        hub.save_cached_config_options(Some(&account_a), &opts);
 
-        // Fresh hub restores cached config options without spawning Copilot CLI.
+        // Fresh hub restores per-account cached config options without spawning Copilot CLI,
+        // and keeps another account's cache cleanly isolated.
         let hub2 = AgentHub::new(tmp.path().to_path_buf());
-        let restored = hub2.get_config_options("new-project", tmp.path()).unwrap();
+        let restored = hub2.load_cached_config_options(Some(&account_a));
         assert_eq!(restored, opts);
+        assert!(hub2.load_cached_config_options(Some(&account_b)).is_empty());
+    }
+
+    #[test]
+    fn global_switch_classification_isolates_pinned_and_protects_busy_sessions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = HelenaStore::open_or_init(tmp.path()).unwrap();
+        let make_proj = |id: &str, pinned: Option<CopilotAccountRef>| ProjectProfile {
+            id: id.into(),
+            name: id.into(),
+            description: String::new(),
+            workspace_path: None,
+            development_branch: None,
+            clients: vec![AgentClient::GithubCopilot],
+            skills: vec![],
+            mcps: vec![],
+            global_instructions: vec![],
+            repos: vec![],
+            sync_mode: None,
+            copilot_account: pinned,
+        };
+        store.save_project(make_proj("proj-idle", None)).unwrap();
+        store.save_project(make_proj("proj-busy", None)).unwrap();
+        store
+            .save_project(make_proj(
+                "proj-pinned",
+                Some(CopilotAccountRef {
+                    login: "bob".into(),
+                    host: "https://github.com".into(),
+                }),
+            ))
+            .unwrap();
+
+        let hub = AgentHub::new(tmp.path().to_path_buf());
+        // Spawn lightweight dummy children so `entry.process` is `Some` (killed at end of test).
+        let spawn_dummy = || -> Arc<ActiveProcess> {
+            #[cfg(windows)]
+            let mut child = std::process::Command::new("cmd")
+                .args(["/C", "ping -n 10 127.0.0.1 >nul"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            #[cfg(not(windows))]
+            let mut child = std::process::Command::new("sleep")
+                .arg("10")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let stdin = child.stdin.take().unwrap();
+            Arc::new(ActiveProcess {
+                child: Mutex::new(child),
+                stdin: Mutex::new(stdin),
+                next_id: AtomicU64::new(1),
+                pending_rpc: Mutex::new(HashMap::new()),
+                pending_server_requests: Mutex::new(HashMap::new()),
+                stderr_tail: Arc::new(Mutex::new(VecDeque::new())),
+                alive: Arc::new(AtomicBool::new(true)),
+                last_activity_ms: Arc::new(AtomicU64::new(now_ms())),
+            })
+        };
+
+        {
+            let mut map = hub.lock_sessions();
+            for (pid, status) in [
+                ("proj-idle", AgentRunStatus::Idle),
+                ("proj-busy", AgentRunStatus::Working),
+                ("proj-pinned", AgentRunStatus::Idle),
+            ] {
+                let mut snap = AgentHub::default_snapshot(pid, "/tmp");
+                snap.status = status;
+                snap.session_id = Some(format!("sid-{pid}"));
+                map.insert(
+                    pid.to_string(),
+                    ProjectSessionEntry {
+                        snapshot: snap,
+                        process: Some(spawn_dummy()),
+                        generation: 1,
+                        silent_capture: None,
+                        replaying_history: false,
+                    },
+                );
+            }
+        }
+
+        let (to_restart, skipped_busy) = hub.classify_sessions_for_global_switch();
+        hub.shutdown_all();
+
+        assert_eq!(to_restart.len(), 1);
+        assert_eq!(to_restart[0].0, "proj-idle");
+        assert_eq!(to_restart[0].1.as_deref(), Some("sid-proj-idle"));
+        assert_eq!(skipped_busy, vec!["proj-busy".to_string()]);
     }
 
     #[test]
@@ -1813,5 +2353,90 @@ mod tests {
             &snap.timeline[3],
             TimelineItem::Assistant { text, streaming: false, .. } if text == "Answer 2"
         ));
+    }
+
+    #[test]
+    fn multi_tab_session_keys_isolate_cache_and_preserve_project_lookup() {
+        let dir = tempdir().unwrap();
+        let store = HelenaStore::open_or_init(dir.path()).unwrap();
+        store
+            .save_project(ProjectProfile {
+                id: "proj-tabs".into(),
+                name: "Tabs Project".into(),
+                description: String::new(),
+                workspace_path: Some("/tmp/ws-tabs".into()),
+                development_branch: None,
+                clients: vec![AgentClient::GithubCopilot],
+                skills: vec![],
+                mcps: vec![],
+                global_instructions: vec![],
+                repos: vec![],
+                sync_mode: None,
+                copilot_account: None,
+            })
+            .unwrap();
+
+        assert_eq!(base_project_id("proj-tabs"), "proj-tabs");
+        assert_eq!(base_project_id("proj-tabs::tab-2"), "proj-tabs");
+        assert_eq!(parse_session_key("proj-tabs"), ("proj-tabs", None));
+        assert_eq!(
+            parse_session_key("proj-tabs::tab-2"),
+            ("proj-tabs", Some("tab-2"))
+        );
+
+        let hub = AgentHub::new(dir.path().to_path_buf());
+        let p1 = hub.session_cache_path("proj-tabs").unwrap();
+        let p2 = hub.session_cache_path("proj-tabs::tab-2").unwrap();
+        assert_ne!(p1, p2);
+        assert!(p1.ends_with("proj-tabs.json"));
+        assert!(p2.ends_with("proj-tabs--tab--tab-2.json"));
+
+        // Save distinct caches for primary and secondary tab and ensure they stay isolated.
+        let mut s1 = AgentHub::default_snapshot("proj-tabs", "/tmp/ws-tabs");
+        s1.last_session_id = Some("sid-main".into());
+        hub.save_session_cache(&s1);
+
+        let mut s2 = AgentHub::default_snapshot("proj-tabs::tab-2", "/tmp/ws-tabs");
+        s2.last_session_id = Some("sid-tab-2".into());
+        hub.save_session_cache(&s2);
+
+        assert_eq!(
+            hub.get_session_snapshot("proj-tabs").last_session_id.as_deref(),
+            Some("sid-main")
+        );
+        let tab2_snap = hub.get_session_snapshot("proj-tabs::tab-2");
+        assert_eq!(tab2_snap.cwd, "/tmp/ws-tabs");
+        assert_eq!(tab2_snap.last_session_id.as_deref(), Some("sid-tab-2"));
+
+        // Closing secondary tab removes its cache & live entry without touching primary tab.
+        {
+            let mut map = hub.sessions.lock().unwrap();
+            map.insert(
+                "proj-tabs".into(),
+                ProjectSessionEntry {
+                    snapshot: s1,
+                    process: None,
+                    generation: 1,
+                    silent_capture: None,
+                    replaying_history: false,
+                },
+            );
+            map.insert(
+                "proj-tabs::tab-2".into(),
+                ProjectSessionEntry {
+                    snapshot: s2,
+                    process: None,
+                    generation: 2,
+                    silent_capture: None,
+                    replaying_history: false,
+                },
+            );
+        }
+        hub.close_session_tab("proj-tabs::tab-2");
+        assert!(!p2.exists());
+        assert!(p1.exists());
+        let badges = hub.list_all_status_badges();
+        assert_eq!(badges.len(), 1);
+        assert_eq!(badges[0].project_id, "proj-tabs");
     }
 }

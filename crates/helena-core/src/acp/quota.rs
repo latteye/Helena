@@ -1,9 +1,12 @@
+use super::accounts::resolve_copilot_api_auth_for;
 use super::types::{now_ms, CopilotAccountUsage, CopilotQuotaBucket};
 use crate::error::{HelenaError, Result};
+use crate::model::CopilotAccountRef;
 use serde_json::Value;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+#[allow(dead_code)]
 pub(super) fn extract_copilot_endpoint_from_keychain_meta(meta: &str) -> String {
     // Keychain `acct` attribute for `copilot-cli` looks like:
     //   "acct"<blob>="https://github.com:<login>:github"
@@ -28,55 +31,6 @@ pub(super) fn extract_copilot_endpoint_from_keychain_meta(meta: &str) -> String 
         }
     }
     "https://api.github.com/copilot_internal/user".to_string()
-}
-
-fn resolve_copilot_api_auth() -> Result<(String, String)> {
-    // 1. On macOS, Copilot CLI stores its OAuth token in Keychain under service "copilot-cli".
-    #[cfg(target_os = "macos")]
-    {
-        let mut pw_cmd = Command::new("/usr/bin/security");
-        pw_cmd.args(["find-generic-password", "-s", "copilot-cli", "-w"]);
-        if let Ok(out) = pw_cmd.output() {
-            if out.status.success() {
-                let token = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if !token.is_empty() {
-                    let mut meta_cmd = Command::new("/usr/bin/security");
-                    meta_cmd.args(["find-generic-password", "-s", "copilot-cli"]);
-                    let endpoint = meta_cmd
-                        .output()
-                        .ok()
-                        .filter(|o| o.status.success())
-                        .map(|o| {
-                            extract_copilot_endpoint_from_keychain_meta(
-                                &String::from_utf8_lossy(&o.stdout),
-                            )
-                        })
-                        .unwrap_or_else(|| {
-                            "https://api.github.com/copilot_internal/user".to_string()
-                        });
-                    return Ok((endpoint, token));
-                }
-            }
-        }
-    }
-
-    // 2. Fallback to environment tokens honored by GitHub Copilot CLI.
-    for key in ["COPILOT_GITHUB_TOKEN", "GITHUB_TOKEN", "GH_TOKEN"] {
-        if let Ok(val) = std::env::var(key) {
-            let trimmed = val.trim().to_string();
-            if !trimmed.is_empty() {
-                return Ok((
-                    "https://api.github.com/copilot_internal/user".to_string(),
-                    trimmed,
-                ));
-            }
-        }
-    }
-
-    Err(HelenaError::Acp(
-        "GitHub Copilot credentials not found (run `copilot` to sign in or set COPILOT_GITHUB_TOKEN)."
-            .into(),
-    ))
 }
 
 fn parse_quota_bucket(quota_id: &str, v: &Value) -> CopilotQuotaBucket {
@@ -232,10 +186,14 @@ pub(super) fn parse_copilot_account_usage(v: &Value) -> CopilotAccountUsage {
 
 /// Fetch monthly GitHub Copilot account quota (Plan, AI Credits / Premium Requests,
 /// percent used, and monthly reset date) from GitHub's `copilot_internal/user` API.
+/// When `target_account` is `Some`, queries that exact account (for per-project bindings);
+/// otherwise queries the active Copilot CLI account (`lastLoggedInUser` / env token).
 /// Passes the Authorization header to curl via stdin (`--config -`) so credentials
 /// never appear in process arguments or logs.
-pub fn fetch_copilot_account_usage() -> Result<CopilotAccountUsage> {
-    let (endpoint, token) = resolve_copilot_api_auth()?;
+pub fn fetch_copilot_account_usage(
+    target_account: Option<&CopilotAccountRef>,
+) -> Result<CopilotAccountUsage> {
+    let (endpoint, token, resolved_account) = resolve_copilot_api_auth_for(target_account)?;
 
     let mut cmd = Command::new("curl");
     cmd.args([
@@ -291,5 +249,9 @@ pub fn fetch_copilot_account_usage() -> Result<CopilotAccountUsage> {
         }
     }
 
-    Ok(parse_copilot_account_usage(&parsed))
+    let mut usage = parse_copilot_account_usage(&parsed);
+    if usage.login.is_none() {
+        usage.login = resolved_account.map(|a| a.login);
+    }
+    Ok(usage)
 }

@@ -16,6 +16,7 @@ import {
   GitBranch,
   GitCommitHorizontal,
   List,
+  Loader2,
   MessageSquare,
   MessageSquarePlus,
   Network,
@@ -26,6 +27,7 @@ import {
   RefreshCw,
   Rows3,
   Search,
+  Send,
   Square,
   Trash2,
   UnfoldVertical,
@@ -34,8 +36,13 @@ import {
 import { api } from "../api";
 import type { I18nStrings } from "../i18n";
 import { copyTextToClipboard } from "../utils/clipboard";
+import { BranchPrStatusBar } from "./BranchPrStatusBar";
 import { OpenInMenu } from "./OpenInMenu";
+import { BaseRefDropdown } from "./review/BaseRefDropdown";
+import { PrDiscussionDrawer } from "./review/PrDiscussionDrawer";
+import { PrThreadCard } from "./review/PrThreadCard";
 import { ReviewCommentsTray } from "./review/ReviewCommentsTray";
+import { SubmitPrReviewModal } from "./review/SubmitPrReviewModal";
 import {
   buildFileTree,
   buildSplitRows,
@@ -59,14 +66,25 @@ import {
   highlightLines,
 } from "../lib/syntax";
 import type {
+  BranchPrLookup,
   DiffFileEntry,
   DiffHunk,
   DiffMode,
   FileDiffDetail,
   FullFileContent,
+  PrNewInlineComment,
+  PrReviewDiscussion,
+  PrReviewSubmitEvent,
+  PrReviewThread,
   RepoDiffSummary,
   ReviewRepoSummary,
 } from "../types";
+
+const prDiscussionCache = new Map<string, PrReviewDiscussion>();
+
+function normalizeRelPath(p: string): string {
+  return p.replace(/^\.?\//, "");
+}
 
 interface Props {
   projectId: string;
@@ -75,6 +93,8 @@ interface Props {
   onSendDiffToPeer?: (diffPayload: string) => void;
   compact?: boolean;
   refreshSignal?: number;
+  prStatusEnabled?: boolean;
+  prReviewPollMinutes?: number;
 }
 
 export const CodeReviewPanel: React.FC<Props> = ({
@@ -84,6 +104,8 @@ export const CodeReviewPanel: React.FC<Props> = ({
   onSendDiffToPeer,
   compact = false,
   refreshSignal = 0,
+  prStatusEnabled = true,
+  prReviewPollMinutes = 10,
 }) => {
   const [repos, setRepos] = useState<ReviewRepoSummary[]>([]);
   const [selectedRepoPath, setSelectedRepoPath] = useState<string>("");
@@ -139,8 +161,26 @@ export const CodeReviewPanel: React.FC<Props> = ({
   );
   const [draftAnchor, setDraftAnchor] = useState<DraftAnchor | null>(null);
   const [draftBody, setDraftBody] = useState("");
+  const [postingInlineToPr, setPostingInlineToPr] = useState(false);
+  const [inlinePrError, setInlinePrError] = useState<string | null>(null);
   const [trayExpanded, setTrayExpanded] = useState(false);
   const [activeHunkIdx, setActiveHunkIdx] = useState(0);
+
+  // Bidirectional GitHub PR Review sync state
+  const [prLookup, setPrLookup] = useState<BranchPrLookup | null>(null);
+  const [prDiscussion, setPrDiscussion] = useState<PrReviewDiscussion | null>(
+    null,
+  );
+  const [prDiscussionLoading, setPrDiscussionLoading] = useState(false);
+  const [prDiscussionError, setPrDiscussionError] = useState<string | null>(
+    null,
+  );
+  const [prDiscussionOpen, setPrDiscussionOpen] = useState(false);
+  const [submitPrReviewOpen, setSubmitPrReviewOpen] = useState(false);
+  const [unanchoredPrOpen, setUnanchoredPrOpen] = useState(false);
+  const [prRefreshTrigger, setPrRefreshTrigger] = useState(0);
+  const [prToast, setPrToast] = useState<string | null>(null);
+  const prDiscussionReqIdRef = useRef(0);
 
   const fullFileContainerRef = useRef<HTMLDivElement | null>(null);
   const diffContainerRef = useRef<HTMLDivElement | null>(null);
@@ -222,6 +262,343 @@ export const CodeReviewPanel: React.FC<Props> = ({
   const selectedRepo = useMemo(
     () => repos.find((r) => r.path === selectedRepoPath) ?? null,
     [repos, selectedRepoPath],
+  );
+
+  const activePr =
+    prLookup?.status === "found" && prLookup.pr ? prLookup.pr : null;
+  const activeOpenPr = activePr && activePr.state === "OPEN" ? activePr : null;
+  const activeRemoteUrl = selectedRepo?.remote_url?.trim() || "";
+
+  const fetchPrDiscussion = useCallback(
+    async (remoteUrl: string, prNumber: number, force = false) => {
+      const key = `${remoteUrl}::${prNumber}`;
+      if (!force) {
+        const cached = prDiscussionCache.get(key);
+        if (cached) {
+          setPrDiscussion(cached);
+          setPrDiscussionError(null);
+          return;
+        }
+      }
+      const myReq = ++prDiscussionReqIdRef.current;
+      setPrDiscussionLoading(true);
+      setPrDiscussionError(null);
+      try {
+        const data = await api.getPrReviewDiscussion(remoteUrl, prNumber);
+        if (prDiscussionReqIdRef.current !== myReq) return;
+        prDiscussionCache.set(key, data);
+        setPrDiscussion(data);
+      } catch (err) {
+        if (prDiscussionReqIdRef.current !== myReq) return;
+        setPrDiscussionError(String(err));
+      } finally {
+        if (prDiscussionReqIdRef.current === myReq) {
+          setPrDiscussionLoading(false);
+        }
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    setPrDiscussionOpen(false);
+    setSubmitPrReviewOpen(false);
+    setUnanchoredPrOpen(false);
+    setInlinePrError(null);
+    if (!prStatusEnabled || !activeRemoteUrl || !activePr) {
+      setPrDiscussion(null);
+      setPrDiscussionError(null);
+      setPrDiscussionLoading(false);
+      return;
+    }
+    void fetchPrDiscussion(activeRemoteUrl, activePr.number, false);
+  }, [prStatusEnabled, activeRemoteUrl, activePr?.number, fetchPrDiscussion]);
+
+  const handleRefreshPrDiscussion = useCallback(() => {
+    if (!activeRemoteUrl || !activePr) return;
+    void fetchPrDiscussion(activeRemoteUrl, activePr.number, true);
+  }, [activeRemoteUrl, activePr, fetchPrDiscussion]);
+
+  const handleReplyPrThread = useCallback(
+    async (threadId: string, body: string) => {
+      if (!activeRemoteUrl || !activePr) {
+        throw new Error("No active PR");
+      }
+      const newComment = await api.replyPrReviewThread(
+        activeRemoteUrl,
+        threadId,
+        body,
+      );
+      setPrDiscussion((prev) => {
+        if (!prev) return prev;
+        const next: PrReviewDiscussion = {
+          ...prev,
+          threads: prev.threads.map((th) =>
+            th.id === threadId
+              ? { ...th, comments: [...th.comments, newComment] }
+              : th,
+          ),
+        };
+        prDiscussionCache.set(`${activeRemoteUrl}::${activePr.number}`, next);
+        return next;
+      });
+    },
+    [activeRemoteUrl, activePr],
+  );
+
+  const handleToggleResolvePrThread = useCallback(
+    async (threadId: string, resolved: boolean) => {
+      if (!activeRemoteUrl || !activePr) {
+        throw new Error("No active PR");
+      }
+      const res = await api.setPrReviewThreadResolved(
+        activeRemoteUrl,
+        threadId,
+        resolved,
+      );
+      setPrDiscussion((prev) => {
+        if (!prev) return prev;
+        const next: PrReviewDiscussion = {
+          ...prev,
+          threads: prev.threads.map((th) =>
+            th.id === threadId
+              ? {
+                  ...th,
+                  is_resolved: res.is_resolved,
+                  resolved_by: res.resolved_by ?? null,
+                }
+              : th,
+          ),
+        };
+        prDiscussionCache.set(`${activeRemoteUrl}::${activePr.number}`, next);
+        return next;
+      });
+    },
+    [activeRemoteUrl, activePr],
+  );
+
+  const handleAddPrIssueComment = useCallback(
+    async (body: string) => {
+      if (!activeRemoteUrl || !activePr) {
+        throw new Error("No active PR");
+      }
+      const created = await api.addPrIssueComment(
+        activeRemoteUrl,
+        activePr.number,
+        body,
+      );
+      setPrDiscussion((prev) => {
+        if (!prev) return prev;
+        const next: PrReviewDiscussion = {
+          ...prev,
+          issue_comments: [...prev.issue_comments, created],
+        };
+        prDiscussionCache.set(`${activeRemoteUrl}::${activePr.number}`, next);
+        return next;
+      });
+    },
+    [activeRemoteUrl, activePr],
+  );
+
+  const handleSubmitFullPrReview = useCallback(
+    async (
+      event: PrReviewSubmitEvent,
+      body: string,
+      inlineComments: PrNewInlineComment[],
+      clearIncludedLocalComments: boolean,
+    ) => {
+      if (!activeRemoteUrl || !activeOpenPr) {
+        throw new Error("No active open PR");
+      }
+      const commitId =
+        activeOpenPr.head_ref_oid ?? prDiscussion?.head_ref_oid ?? null;
+      await api.submitPrReview(
+        activeRemoteUrl,
+        activeOpenPr.number,
+        event,
+        body,
+        inlineComments,
+        commitId,
+      );
+      if (clearIncludedLocalComments && selectedRepoPath) {
+        setComments((prev) =>
+          prev.filter((c) => c.repoPath !== selectedRepoPath),
+        );
+        setTrayExpanded(false);
+      }
+      setPrToast(t.prSubmitReviewSuccess);
+      window.setTimeout(() => setPrToast(null), 3500);
+      setPrRefreshTrigger((n) => n + 1);
+      await fetchPrDiscussion(activeRemoteUrl, activeOpenPr.number, true);
+    },
+    [
+      activeRemoteUrl,
+      activeOpenPr,
+      prDiscussion?.head_ref_oid,
+      selectedRepoPath,
+      fetchPrDiscussion,
+      t.prSubmitReviewSuccess,
+    ],
+  );
+
+  const handlePostInlineDraftToPr = useCallback(async () => {
+    if (
+      !draftAnchor ||
+      !selectedFile ||
+      !activeRemoteUrl ||
+      !activeOpenPr ||
+      postingInlineToPr
+    ) {
+      return;
+    }
+    const text = draftBody.trim();
+    if (!text) return;
+    setPostingInlineToPr(true);
+    setInlinePrError(null);
+    try {
+      const normalizedEnd =
+        draftAnchor.endLine && draftAnchor.endLine > draftAnchor.lineNumber
+          ? draftAnchor.endLine
+          : null;
+      const inlineComment: PrNewInlineComment = {
+        path: selectedFile,
+        line: normalizedEnd ?? draftAnchor.lineNumber,
+        start_line: normalizedEnd ? draftAnchor.lineNumber : null,
+        side: draftAnchor.side === "old" ? "LEFT" : "RIGHT",
+        body: text,
+      };
+      const commitId =
+        activeOpenPr.head_ref_oid ?? prDiscussion?.head_ref_oid ?? null;
+      await api.submitPrReview(
+        activeRemoteUrl,
+        activeOpenPr.number,
+        "COMMENT",
+        "",
+        [inlineComment],
+        commitId,
+      );
+      setDraftAnchor(null);
+      setDraftBody("");
+      setPrToast(t.prSubmitReviewSuccess);
+      window.setTimeout(() => setPrToast(null), 3500);
+      await fetchPrDiscussion(activeRemoteUrl, activeOpenPr.number, true);
+    } catch (err) {
+      setInlinePrError(String(err));
+    } finally {
+      setPostingInlineToPr(false);
+    }
+  }, [
+    draftAnchor,
+    draftBody,
+    selectedFile,
+    activeRemoteUrl,
+    activeOpenPr,
+    postingInlineToPr,
+    prDiscussion?.head_ref_oid,
+    fetchPrDiscussion,
+    t.prSubmitReviewSuccess,
+  ]);
+
+  const handleAskAgentPrThread = useCallback(
+    (thread: PrReviewThread) => {
+      if (!onAskAgent) return;
+      const repoLabel = selectedRepo?.name ?? "repo";
+      const prLabel = activePr ? ` (PR #${activePr.number})` : "";
+      const endLine = thread.line ?? thread.original_line;
+      const startLine = thread.start_line ?? thread.original_start_line;
+      const lineStr = endLine
+        ? startLine && startLine !== endLine
+          ? `L${Math.min(startLine, endLine)}-L${Math.max(startLine, endLine)}`
+          : `L${endLine}`
+        : "";
+      const conv = thread.comments
+        .map((c) => `- **@${c.author}**:\n  ${c.body.replace(/\n/g, "\n  ")}`)
+        .join("\n");
+      const prompt = `Please address this GitHub PR review thread${prLabel} in \`${repoLabel}\` · \`${thread.path}\`${lineStr ? ` (${lineStr})` : ""}:\n\n${conv}\n\nPlease inspect the code and apply the requested fix directly, or explain if a trade-off discussion is needed.`;
+      onAskAgent(prompt);
+    },
+    [onAskAgent, selectedRepo?.name, activePr],
+  );
+
+  const prReviewThreadStats = useMemo(() => {
+    if (!activePr) return null;
+    const threads = prDiscussion?.threads ?? [];
+    return {
+      unresolved: threads.filter((th) => !th.is_resolved).length,
+      total: threads.length,
+      conversationCount: prDiscussion?.issue_comments.length ?? 0,
+      loading: prDiscussionLoading,
+    };
+  }, [activePr, prDiscussion, prDiscussionLoading]);
+
+  const prUnresolvedCountByFile = useMemo(() => {
+    const map = new Map<string, number>();
+    if (!prDiscussion) return map;
+    for (const th of prDiscussion.threads) {
+      if (th.is_resolved) continue;
+      const norm = normalizeRelPath(th.path);
+      map.set(norm, (map.get(norm) ?? 0) + 1);
+    }
+    return map;
+  }, [prDiscussion]);
+
+  const currentFilePrThreads = useMemo(() => {
+    if (!prDiscussion || !selectedFile) return [];
+    const target = normalizeRelPath(selectedFile);
+    return prDiscussion.threads.filter(
+      (th) => normalizeRelPath(th.path) === target,
+    );
+  }, [prDiscussion, selectedFile]);
+
+  const renderedDiffLineKeys = useMemo(() => {
+    const set = new Set<string>();
+    if (!fileDiff) return set;
+    for (const hunk of fileDiff.hunks) {
+      for (const line of hunk.lines) {
+        if (line.old_line !== null) set.add(`LEFT:${line.old_line}`);
+        if (line.new_line !== null) set.add(`RIGHT:${line.new_line}`);
+      }
+    }
+    for (const lines of Object.values(expandedGaps)) {
+      for (const ex of lines) {
+        set.add(`RIGHT:${ex.newLine}`);
+      }
+    }
+    return set;
+  }, [fileDiff, expandedGaps]);
+
+  const anchoredPrThreadsForLine = useCallback(
+    (oldLine: number | null, newLine: number | null): PrReviewThread[] => {
+      if (currentFilePrThreads.length === 0) return [];
+      return currentFilePrThreads.filter((th) => {
+        if (th.is_outdated || !th.line) return false;
+        if (th.diff_side === "LEFT") {
+          return oldLine !== null && th.line === oldLine;
+        }
+        return newLine !== null && th.line === newLine;
+      });
+    },
+    [currentFilePrThreads],
+  );
+
+  const unanchoredFilePrThreads = useMemo(() => {
+    if (currentFilePrThreads.length === 0) return [];
+    return currentFilePrThreads.filter((th) => {
+      if (th.is_outdated || !th.line) return true;
+      if (viewKind === "full") {
+        return th.diff_side === "LEFT";
+      }
+      const key = `${th.diff_side === "LEFT" ? "LEFT" : "RIGHT"}:${th.line}`;
+      return !renderedDiffLineKeys.has(key);
+    });
+  }, [currentFilePrThreads, viewKind, renderedDiffLineKeys]);
+
+  const currentRepoComments = useMemo(
+    () =>
+      selectedRepoPath
+        ? comments.filter((c) => c.repoPath === selectedRepoPath)
+        : [],
+    [comments, selectedRepoPath],
   );
 
   // Load repos for project
@@ -812,12 +1189,30 @@ export const CodeReviewPanel: React.FC<Props> = ({
     matched: ReviewComment[],
     colSpan: number,
     isComposingHere: boolean,
+    matchedPrThreads: PrReviewThread[] = [],
   ) => {
-    if (matched.length === 0 && !isComposingHere) return null;
+    if (
+      matched.length === 0 &&
+      matchedPrThreads.length === 0 &&
+      !isComposingHere
+    ) {
+      return null;
+    }
     return (
       <tr className="bg-slate-900/80">
         <td colSpan={colSpan} className="border-y border-slate-800 px-3 py-2 font-sans">
           <div className="space-y-2">
+            {matchedPrThreads.map((thread) => (
+              <PrThreadCard
+                key={thread.id}
+                thread={thread}
+                onReply={handleReplyPrThread}
+                onToggleResolve={handleToggleResolvePrThread}
+                onAskAgent={onAskAgent ? handleAskAgentPrThread : undefined}
+                t={t}
+              />
+            ))}
+
             {matched.map((c) => {
               const isEditingThis = draftAnchor?.editingId === c.id;
               if (isEditingThis) return null;
@@ -926,20 +1321,44 @@ export const CodeReviewPanel: React.FC<Props> = ({
                   placeholder={t.reviewCommentPlaceholder}
                   className="w-full resize-y rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100 placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
                 />
-                <div className="mt-2 flex items-center justify-end gap-1.5">
+                {inlinePrError && (
+                  <div className="mt-1.5 rounded border border-rose-500/35 bg-rose-950/40 px-2 py-1 text-[11px] text-rose-300">
+                    {inlinePrError}
+                  </div>
+                )}
+                <div className="mt-2 flex flex-wrap items-center justify-end gap-1.5">
                   <button
                     type="button"
+                    disabled={postingInlineToPr}
                     onClick={() => {
                       setDraftAnchor(null);
                       setDraftBody("");
+                      setInlinePrError(null);
                     }}
-                    className="rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1 text-[11px] text-slate-300 hover:bg-slate-700"
+                    className="rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1 text-[11px] text-slate-300 hover:bg-slate-700 disabled:opacity-45"
                   >
                     {t.cancel}
                   </button>
+                  {activeOpenPr && !draftAnchor.editingId && (
+                    <button
+                      type="button"
+                      disabled={!draftBody.trim() || postingInlineToPr}
+                      onClick={() => void handlePostInlineDraftToPr()}
+                      className="inline-flex items-center gap-1 rounded-md border border-emerald-500/45 bg-emerald-600/20 px-2.5 py-1 text-[11px] font-medium text-emerald-200 hover:bg-emerald-600/35 disabled:opacity-45 cursor-pointer"
+                    >
+                      {postingInlineToPr ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Send className="h-3 w-3" />
+                      )}
+                      {postingInlineToPr
+                        ? t.prPostingInline
+                        : t.prPostInlineNow}
+                    </button>
+                  )}
                   <button
                     type="button"
-                    disabled={!draftBody.trim()}
+                    disabled={!draftBody.trim() || postingInlineToPr}
                     onClick={saveDraftComment}
                     className="inline-flex items-center gap-1 rounded-md bg-indigo-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-indigo-500 disabled:opacity-45"
                   >
@@ -1072,17 +1491,11 @@ export const CodeReviewPanel: React.FC<Props> = ({
           {mode !== "working_tree" && selectedRepo && (
             <div className="flex items-center gap-1 text-xs">
               <span className="text-slate-400">{t.reviewBase}:</span>
-              <select
+              <BaseRefDropdown
                 value={baseRef}
-                onChange={(e) => setBaseRef(e.target.value)}
-                className="rounded-md border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-xs text-slate-200 focus:border-indigo-500 focus:outline-none"
-              >
-                {selectedRepo.available_refs.map((refName) => (
-                  <option key={refName} value={refName}>
-                    {refName}
-                  </option>
-                ))}
-              </select>
+                options={selectedRepo.available_refs}
+                onChange={setBaseRef}
+              />
             </div>
           )}
         </div>
@@ -1160,6 +1573,56 @@ export const CodeReviewPanel: React.FC<Props> = ({
             {selectedRepo.path}
           </span>
         </div>
+      )}
+
+      {/* Current branch GitHub PR status bar (only when repo has remote_url & enabled) */}
+      <BranchPrStatusBar
+        repo={selectedRepo}
+        enabled={prStatusEnabled}
+        reviewPollMinutes={prReviewPollMinutes}
+        refreshTrigger={prRefreshTrigger}
+        onPrLookupChange={setPrLookup}
+        onManualRefresh={handleRefreshPrDiscussion}
+        reviewThreadStats={prReviewThreadStats}
+        discussionOpen={prDiscussionOpen}
+        onToggleDiscussion={() => setPrDiscussionOpen((v) => !v)}
+        onOpenSubmitReview={
+          activeOpenPr ? () => setSubmitPrReviewOpen(true) : undefined
+        }
+        t={t}
+      />
+
+      {prToast && (
+        <div className="border-b border-emerald-500/40 bg-emerald-950/60 px-3 py-1.5 text-xs font-medium text-emerald-200">
+          {prToast}
+        </div>
+      )}
+
+      {prDiscussionOpen && activePr && (
+        <PrDiscussionDrawer
+          pr={activePr}
+          discussion={prDiscussion}
+          loading={prDiscussionLoading}
+          error={prDiscussionError}
+          onRefresh={handleRefreshPrDiscussion}
+          onClose={() => setPrDiscussionOpen(false)}
+          onOpenSubmitReview={
+            activeOpenPr ? () => setSubmitPrReviewOpen(true) : undefined
+          }
+          onJumpToFile={(path, line) => {
+            const norm = normalizeRelPath(path);
+            const matched = summary?.files.find(
+              (f) => normalizeRelPath(f.path) === norm,
+            );
+            setSelectedFile(matched ? matched.path : norm);
+            setTargetLine(line ?? null);
+          }}
+          onReplyThread={handleReplyPrThread}
+          onToggleResolveThread={handleToggleResolvePrThread}
+          onAddIssueComment={handleAddPrIssueComment}
+          onAskAgentThread={onAskAgent ? handleAskAgentPrThread : undefined}
+          t={t}
+        />
       )}
 
       {error && (
@@ -1315,6 +1778,19 @@ export const CodeReviewPanel: React.FC<Props> = ({
                                       {fileCommentCounts.get(f.path)}
                                     </span>
                                   )}
+                                  {(prUnresolvedCountByFile.get(
+                                    normalizeRelPath(f.path),
+                                  ) ?? 0) > 0 && (
+                                    <span
+                                      title={t.prThreadsBadge}
+                                      className="inline-flex items-center gap-0.5 rounded border border-sky-500/45 bg-sky-950/70 px-1 py-0 text-[10px] font-medium text-sky-300"
+                                    >
+                                      PR{" "}
+                                      {prUnresolvedCountByFile.get(
+                                        normalizeRelPath(f.path),
+                                      )}
+                                    </span>
+                                  )}
                                 </>
                               )}
                             </div>
@@ -1431,6 +1907,19 @@ export const CodeReviewPanel: React.FC<Props> = ({
                                         <span className="inline-flex items-center gap-0.5 rounded border border-indigo-500/40 bg-indigo-950/70 px-1 py-0 text-[10px] font-medium text-indigo-300">
                                           <MessageSquare className="h-2.5 w-2.5" />
                                           {commentCount}
+                                        </span>
+                                      )}
+                                      {(prUnresolvedCountByFile.get(
+                                        normalizeRelPath(f.path),
+                                      ) ?? 0) > 0 && (
+                                        <span
+                                          title={t.prThreadsBadge}
+                                          className="inline-flex items-center gap-0.5 rounded border border-sky-500/45 bg-sky-950/70 px-1 py-0 text-[10px] font-medium text-sky-300"
+                                        >
+                                          PR{" "}
+                                          {prUnresolvedCountByFile.get(
+                                            normalizeRelPath(f.path),
+                                          )}
                                         </span>
                                       )}
                                     </>
@@ -1650,6 +2139,49 @@ export const CodeReviewPanel: React.FC<Props> = ({
                 </div>
 
                 {/* Content pane */}
+                {!loadingFile && unanchoredFilePrThreads.length > 0 && (
+                  <div className="border-b border-amber-500/30 bg-slate-900/90 px-3 py-1.5 font-sans">
+                    <button
+                      type="button"
+                      onClick={() => setUnanchoredPrOpen((v) => !v)}
+                      className="flex w-full items-center justify-between gap-2 text-left text-[11px] font-medium text-amber-300 hover:text-amber-200 cursor-pointer"
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        {unanchoredPrOpen ? (
+                          <ChevronDown className="h-3.5 w-3.5" />
+                        ) : (
+                          <ChevronRight className="h-3.5 w-3.5" />
+                        )}
+                        {t.prUnanchoredThreadsTitle} (
+                        {unanchoredFilePrThreads.length})
+                      </span>
+                      <span className="text-[10px] text-slate-400">
+                        {
+                          unanchoredFilePrThreads.filter((th) => !th.is_resolved)
+                            .length
+                        }{" "}
+                        {t.prThreadsUnresolved}
+                      </span>
+                    </button>
+                    {unanchoredPrOpen && (
+                      <div className="mt-2 space-y-2">
+                        {unanchoredFilePrThreads.map((thread) => (
+                          <PrThreadCard
+                            key={thread.id}
+                            thread={thread}
+                            onReply={handleReplyPrThread}
+                            onToggleResolve={handleToggleResolvePrThread}
+                            onAskAgent={
+                              onAskAgent ? handleAskAgentPrThread : undefined
+                            }
+                            t={t}
+                          />
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 {loadingFile ? (
                   <div className="flex flex-1 items-center justify-center text-xs text-slate-400">
                     {t.loading}
@@ -1788,6 +2320,10 @@ export const CodeReviewPanel: React.FC<Props> = ({
                                               matchedComments,
                                               5,
                                               isComposingHere,
+                                              anchoredPrThreadsForLine(
+                                                null,
+                                                ex.newLine,
+                                              ),
                                             )}
                                           </React.Fragment>
                                         );
@@ -1875,6 +2411,10 @@ export const CodeReviewPanel: React.FC<Props> = ({
                                               matchedComments,
                                               4,
                                               isComposingHere,
+                                              anchoredPrThreadsForLine(
+                                                null,
+                                                ex.newLine,
+                                              ),
                                             )}
                                           </React.Fragment>
                                         );
@@ -2047,6 +2587,10 @@ export const CodeReviewPanel: React.FC<Props> = ({
                                             matchedComments,
                                             5,
                                             isComposingHere,
+                                            anchoredPrThreadsForLine(
+                                              line.old_line ?? null,
+                                              line.new_line ?? null,
+                                            ),
                                           )}
                                         </React.Fragment>
                                       );
@@ -2212,6 +2756,10 @@ export const CodeReviewPanel: React.FC<Props> = ({
                                             matchedComments,
                                             4,
                                             isComposingHere,
+                                            anchoredPrThreadsForLine(
+                                              leftNo,
+                                              rightNo,
+                                            ),
                                           )}
                                         </React.Fragment>
                                       );
@@ -2328,6 +2876,7 @@ export const CodeReviewPanel: React.FC<Props> = ({
                                   matchedComments,
                                   4,
                                   isComposingHere,
+                                  anchoredPrThreadsForLine(null, lineNo),
                                 )}
                               </React.Fragment>
                             );
@@ -2355,8 +2904,26 @@ export const CodeReviewPanel: React.FC<Props> = ({
           setTrayExpanded(false);
         }}
         onSendAllComments={onAskAgent ? handleSendAllComments : undefined}
+        onSubmitToPr={
+          activeOpenPr && currentRepoComments.length > 0
+            ? () => setSubmitPrReviewOpen(true)
+            : undefined
+        }
         t={t}
       />
+
+      {/* Submit Full GitHub PR Review Modal */}
+      {submitPrReviewOpen && activeOpenPr && selectedRepo && (
+        <SubmitPrReviewModal
+          pr={activeOpenPr}
+          repoName={selectedRepo.name}
+          viewerLogin={prDiscussion?.viewer_login ?? null}
+          localComments={currentRepoComments}
+          onSubmit={handleSubmitFullPrReview}
+          onClose={() => setSubmitPrReviewOpen(false)}
+          t={t}
+        />
+      )}
     </div>
   );
 };

@@ -185,6 +185,7 @@ impl HelenaStore {
     pub fn upsert_repo(&self, mut entry: RepoCatalogEntry) -> Result<RepoCatalogEntry> {
         validate_id(&entry.id)?;
         entry.local_path = entry.local_path.trim().to_string();
+        entry.remote_url = normalize_catalog_remote_url(entry.remote_url.as_deref())?;
         let mut config = self.load_config()?;
         config.repos.insert(entry.id.clone(), entry.clone());
         self.save_config(&config)?;
@@ -955,4 +956,46 @@ fn read_mcp_package_file(id: &str, path: &Path) -> Result<McpPackage> {
         servers,
         path: path.to_string_lossy().to_string(),
     })
+}
+
+fn normalize_catalog_remote_url(raw: Option<&str>) -> Result<Option<String>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(HelenaError::InvalidInput(
+            "Remote repository URL cannot contain whitespace or control characters".to_string(),
+        ));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let is_http = lower.starts_with("https://") || lower.starts_with("http://");
+    let is_ssh = lower.starts_with("ssh://");
+    let is_scp = trimmed.contains('@')
+        && !trimmed.contains("://")
+        && trimmed
+            .split_once('@')
+            .and_then(|(_, rest)| rest.split_once(':'))
+            .is_some_and(|(host, path)| !host.is_empty() && !path.is_empty());
+
+    if is_http || is_ssh {
+        let after_scheme = trimmed.split_once("://").map(|(_, r)| r).unwrap_or("");
+        let host_part = after_scheme.split('/').next().unwrap_or("");
+        if host_part.is_empty() {
+            return Err(HelenaError::InvalidInput(format!(
+                "Remote repository URL '{trimmed}' is missing a hostname"
+            )));
+        }
+        return Ok(Some(trimmed.to_string()));
+    }
+    if is_scp {
+        return Ok(Some(trimmed.to_string()));
+    }
+
+    Err(HelenaError::InvalidInput(format!(
+        "Remote repository URL '{trimmed}' must start with https:// (or http://, ssh://, git@host:path)"
+    )))
 }

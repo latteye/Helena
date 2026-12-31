@@ -3,10 +3,16 @@ import {
   AlertCircle,
   BookOpen,
   CheckCircle2,
+  ExternalLink,
   FolderOpen,
+  Globe,
+  Pencil,
   Plus,
   RefreshCw,
+  Save,
+  Sparkles,
   Trash2,
+  X,
 } from "lucide-react";
 import { api, pickDirectory } from "../api";
 import type { I18nDict } from "../i18n";
@@ -60,12 +66,16 @@ export function ReposView({
 }: Props) {
   const [id, setId] = useState("");
   const [localPath, setLocalPath] = useState("");
+  const [remoteUrl, setRemoteUrl] = useState("");
   const [defaultBranch, setDefaultBranch] = useState("");
   const [description, setDescription] = useState("");
+  const [editingRepoId, setEditingRepoId] = useState<string | null>(null);
+  const [detectingRemote, setDetectingRemote] = useState(false);
   const [probes, setProbes] = useState<Record<string, GitRepoProbe>>(() =>
     readCachedProbes(snapshot.config.repos),
   );
   const [probing, setProbing] = useState(false);
+  const formRef = useRef<HTMLFormElement | null>(null);
 
   const repos = useMemo(
     () =>
@@ -164,6 +174,77 @@ export function ReposView({
     void probeAll(false);
   }, [probeAll]);
 
+  function isHttpUrl(url?: string | null): boolean {
+    if (!url) return false;
+    const lower = url.trim().toLowerCase();
+    return lower.startsWith("https://") || lower.startsWith("http://");
+  }
+
+  function resetForm() {
+    setId("");
+    setLocalPath("");
+    setRemoteUrl("");
+    setDefaultBranch("");
+    setDescription("");
+    setEditingRepoId(null);
+  }
+
+  function handleStartEdit(repo: RepoCatalogEntry) {
+    setEditingRepoId(repo.id);
+    setId(repo.id);
+    setLocalPath(repo.local_path);
+    setRemoteUrl(repo.remote_url ?? "");
+    setDefaultBranch(repo.default_branch ?? "");
+    setDescription(repo.description);
+    formRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+
+  async function handleOpenRemote(url: string) {
+    try {
+      await api.openExternalUrl(url);
+    } catch (err) {
+      onNotify(String(err), true);
+    }
+  }
+
+  async function handleDetectRemote() {
+    const trimmedPath = localPath.trim();
+    if (!trimmedPath) return;
+    setDetectingRemote(true);
+    try {
+      const p = await api.probeGitRepoPath(trimmedPath);
+      if (p.default_branch && !defaultBranch.trim()) {
+        setDefaultBranch(p.default_branch);
+      }
+      if (p.remote_url) {
+        setRemoteUrl(p.remote_url);
+        onNotify(`${t.remoteUrlDetected}: ${p.remote_url}`);
+      } else {
+        onNotify(t.remoteUrlNotFound, true);
+      }
+    } catch (err) {
+      onNotify(String(err), true);
+    } finally {
+      setDetectingRemote(false);
+    }
+  }
+
+  async function handleApplyDetectedRemote(
+    repo: RepoCatalogEntry,
+    detectedUrl: string,
+  ) {
+    try {
+      await api.upsertRepo({
+        ...repo,
+        remote_url: detectedUrl,
+      });
+      await onRefresh();
+      onNotify(t.saved);
+    } catch (err) {
+      onNotify(String(err), true);
+    }
+  }
+
   async function handleBrowse() {
     try {
       const dir = await pickDirectory(t.localPath);
@@ -179,6 +260,9 @@ export function ReposView({
         if (p.default_branch && !defaultBranch.trim()) {
           setDefaultBranch(p.default_branch);
         }
+        if (p.remote_url && !remoteUrl.trim()) {
+          setRemoteUrl(p.remote_url);
+        }
       } catch {
         // ignore probe error during browse
       }
@@ -187,21 +271,19 @@ export function ReposView({
     }
   }
 
-  async function handleAdd(e: React.FormEvent) {
+  async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (!id.trim()) return;
     const entry: RepoCatalogEntry = {
       id: id.trim(),
       local_path: localPath.trim(),
+      remote_url: remoteUrl.trim() || null,
       default_branch: defaultBranch.trim() || null,
       description: description.trim(),
     };
     try {
       await api.upsertRepo(entry);
-      setId("");
-      setLocalPath("");
-      setDefaultBranch("");
-      setDescription("");
+      resetForm();
       await onRefresh();
       onNotify(t.saved);
     } catch (err) {
@@ -212,6 +294,9 @@ export function ReposView({
   async function handleDelete(repoId: string) {
     try {
       await api.deleteRepo(repoId);
+      if (editingRepoId === repoId) {
+        resetForm();
+      }
       await onRefresh();
     } catch (err) {
       onNotify(String(err), true);
@@ -221,12 +306,31 @@ export function ReposView({
   return (
     <div className="h-full overflow-y-auto p-6 space-y-6 max-w-4xl">
       <form
-        onSubmit={handleAdd}
-        className="rounded-xl border border-slate-800 bg-slate-900/60 p-5 space-y-4"
+        ref={formRef}
+        onSubmit={handleSubmit}
+        className={`rounded-xl border p-5 space-y-4 ${
+          editingRepoId
+            ? "border-indigo-500/50 bg-slate-900/80"
+            : "border-slate-800 bg-slate-900/60"
+        }`}
       >
-        <div>
-          <h2 className="text-base font-semibold text-slate-100">{t.addRepo}</h2>
-          <p className="text-xs text-slate-400 mt-0.5">{t.repoCatalogHint}</p>
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <h2 className="text-base font-semibold text-slate-100">
+              {editingRepoId ? `${t.editRepo}: ${editingRepoId}` : t.addRepo}
+            </h2>
+            <p className="text-xs text-slate-400 mt-0.5">{t.repoCatalogHint}</p>
+          </div>
+          {editingRepoId && (
+            <button
+              type="button"
+              onClick={resetForm}
+              className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800 hover:bg-slate-700 px-2.5 py-1 text-xs text-slate-300 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+              {t.cancel}
+            </button>
+          )}
         </div>
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
           <div>
@@ -238,7 +342,8 @@ export function ReposView({
               onChange={(e) => setId(e.target.value)}
               placeholder="e.g. backend-api"
               required
-              className="w-full rounded-md bg-slate-950 border border-slate-700 px-3 py-1.5 text-sm text-slate-100 select-text"
+              disabled={editingRepoId !== null}
+              className="w-full rounded-md bg-slate-950 border border-slate-700 px-3 py-1.5 text-sm text-slate-100 select-text disabled:opacity-60 disabled:cursor-not-allowed"
             />
           </div>
           <div>
@@ -275,6 +380,28 @@ export function ReposView({
           </div>
           <div className="md:col-span-2">
             <label className="block text-xs text-slate-400 mb-1">
+              {t.remoteUrl}
+            </label>
+            <div className="flex gap-2">
+              <input
+                value={remoteUrl}
+                onChange={(e) => setRemoteUrl(e.target.value)}
+                placeholder={t.remoteUrlPlaceholder}
+                className="flex-1 rounded-md bg-slate-950 border border-slate-700 px-3 py-1.5 text-sm font-mono text-slate-100 select-text"
+              />
+              <button
+                type="button"
+                onClick={() => void handleDetectRemote()}
+                disabled={!localPath.trim() || detectingRemote}
+                className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-800 hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed px-3 py-1.5 text-xs text-slate-200 cursor-pointer shrink-0"
+              >
+                <Sparkles className={`w-3.5 h-3.5 ${detectingRemote ? "animate-pulse" : ""}`} />
+                {t.detectRemoteUrl}
+              </button>
+            </div>
+          </div>
+          <div className="md:col-span-2">
+            <label className="block text-xs text-slate-400 mb-1">
               {t.description}
             </label>
             <input
@@ -284,13 +411,28 @@ export function ReposView({
             />
           </div>
         </div>
-        <button
-          type="submit"
-          className="inline-flex items-center gap-1.5 rounded-md bg-indigo-600 hover:bg-indigo-500 px-3.5 py-1.5 text-xs font-medium text-white cursor-pointer"
-        >
-          <Plus className="w-3.5 h-3.5" />
-          {t.addRepo}
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="submit"
+            className="inline-flex items-center gap-1.5 rounded-md bg-indigo-600 hover:bg-indigo-500 px-3.5 py-1.5 text-xs font-medium text-white cursor-pointer"
+          >
+            {editingRepoId ? (
+              <Save className="w-3.5 h-3.5" />
+            ) : (
+              <Plus className="w-3.5 h-3.5" />
+            )}
+            {editingRepoId ? t.save : t.addRepo}
+          </button>
+          {editingRepoId && (
+            <button
+              type="button"
+              onClick={resetForm}
+              className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-800 hover:bg-slate-700 px-3 py-1.5 text-xs text-slate-200 cursor-pointer"
+            >
+              {t.cancel}
+            </button>
+          )}
+        </div>
       </form>
 
       <div className="space-y-2.5">
@@ -380,6 +522,43 @@ export function ReposView({
                     {repo.local_path || "(instructions only)"}
                   </p>
 
+                  {repo.remote_url ? (
+                    <div className="flex items-center gap-1.5 text-xs text-sky-300 min-w-0">
+                      <Globe className="w-3 h-3 shrink-0 text-sky-400/80" />
+                      {isHttpUrl(repo.remote_url) ? (
+                        <button
+                          type="button"
+                          onClick={() => void handleOpenRemote(repo.remote_url!)}
+                          title={t.openRemoteUrl}
+                          className="inline-flex items-center gap-1 font-mono text-sky-300 hover:text-sky-200 hover:underline truncate cursor-pointer select-text"
+                        >
+                          <span className="truncate">{repo.remote_url}</span>
+                          <ExternalLink className="w-3 h-3 shrink-0" />
+                        </button>
+                      ) : (
+                        <span className="font-mono text-slate-400 truncate select-text">
+                          {repo.remote_url}
+                        </span>
+                      )}
+                    </div>
+                  ) : probe?.remote_url ? (
+                    <div className="flex items-center gap-1.5 text-[11px] text-slate-500 min-w-0">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleApplyDetectedRemote(repo, probe.remote_url!)
+                        }
+                        className="inline-flex items-center gap-1 rounded border border-slate-700/80 bg-slate-800/70 hover:bg-slate-800 hover:border-sky-500/40 px-2 py-0.5 text-[11px] text-slate-300 hover:text-sky-200 cursor-pointer max-w-full"
+                      >
+                        <Sparkles className="w-3 h-3 shrink-0 text-sky-400" />
+                        <span className="shrink-0">{t.applyDetectedRemote}:</span>
+                        <span className="font-mono truncate text-sky-300">
+                          {probe.remote_url}
+                        </span>
+                      </button>
+                    </div>
+                  ) : null}
+
                   {repo.description && (
                     <p className="text-xs text-slate-500">{repo.description}</p>
                   )}
@@ -402,6 +581,14 @@ export function ReposView({
                 </div>
 
                 <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => handleStartEdit(repo)}
+                    className="p-1.5 rounded text-slate-400 hover:text-slate-100 hover:bg-slate-800 cursor-pointer"
+                    title={t.editRepo}
+                  >
+                    <Pencil className="w-4 h-4" />
+                  </button>
                   {onEditRepoInstruction && (
                     <button
                       type="button"

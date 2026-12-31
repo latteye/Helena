@@ -10,6 +10,12 @@ use helena_core::git_review::{
     get_repo_diff_summary, get_repo_file_diff, list_project_repos_for_review, read_repo_file_full,
     DiffMode, FileDiffDetail, FullFileContent, RepoDiffSummary, ReviewRepoSummary,
 };
+use helena_core::github::{
+    add_pr_issue_comment, fetch_pr_review_discussion, lookup_branch_pr, probe_gh_cli_status,
+    reply_to_pr_review_thread, set_pr_review_thread_resolved, submit_pr_review, BranchPrLookup,
+    GhCliStatus, PrConversationComment, PrNewInlineComment, PrReviewComment, PrReviewDiscussion,
+    PrReviewThreadResolvedResult,
+};
 use helena_core::importer::{
     import_ai_config, import_instructions_batch, import_mcps_batch, import_skill_dir,
     import_skills_batch, scan_ai_config_with_store, scan_instructions_dir, scan_mcps_dir,
@@ -43,6 +49,18 @@ fn default_true() -> bool {
     true
 }
 
+const MIN_PR_REVIEW_POLL_MINUTES: u32 = 5;
+const DEFAULT_PR_REVIEW_POLL_MINUTES: u32 = 10;
+const MAX_PR_REVIEW_POLL_MINUTES: u32 = 1440;
+
+fn default_pr_review_poll_minutes() -> u32 {
+    DEFAULT_PR_REVIEW_POLL_MINUTES
+}
+
+fn clamp_pr_review_poll_minutes(minutes: u32) -> u32 {
+    minutes.clamp(MIN_PR_REVIEW_POLL_MINUTES, MAX_PR_REVIEW_POLL_MINUTES)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub library_path: String,
@@ -55,6 +73,10 @@ pub struct AppSettings {
     pub notification_sound: bool,
     #[serde(default)]
     pub auto_keep_awake: bool,
+    #[serde(default = "default_true")]
+    pub github_pr_status: bool,
+    #[serde(default = "default_pr_review_poll_minutes")]
+    pub github_pr_review_poll_minutes: u32,
 }
 
 impl Default for AppSettings {
@@ -68,6 +90,8 @@ impl Default for AppSettings {
             desktop_notifications: true,
             notification_sound: true,
             auto_keep_awake: false,
+            github_pr_status: true,
+            github_pr_review_poll_minutes: DEFAULT_PR_REVIEW_POLL_MINUTES,
         }
     }
 }
@@ -271,7 +295,9 @@ fn settings_file_path() -> PathBuf {
 fn load_app_settings() -> AppSettings {
     let path = settings_file_path();
     if let Ok(raw) = fs::read_to_string(path) {
-        if let Ok(parsed) = serde_json::from_str::<AppSettings>(&raw) {
+        if let Ok(mut parsed) = serde_json::from_str::<AppSettings>(&raw) {
+            parsed.github_pr_review_poll_minutes =
+                clamp_pr_review_poll_minutes(parsed.github_pr_review_poll_minutes);
             return parsed;
         }
     }
@@ -301,8 +327,10 @@ fn get_app_settings(state: State<'_, AppState>) -> Result<AppSettings, String> {
 #[tauri::command]
 fn update_app_settings(
     state: State<'_, AppState>,
-    settings: AppSettings,
+    mut settings: AppSettings,
 ) -> Result<AppSettings, String> {
+    settings.github_pr_review_poll_minutes =
+        clamp_pr_review_poll_minutes(settings.github_pr_review_poll_minutes);
     // Validate the new library directory by initializing/opening it first.
     HelenaStore::open_or_init(&settings.library_path).map_err(|e| e.to_string())?;
     persist_app_settings(&settings)?;
@@ -1334,6 +1362,50 @@ fn open_in_editor(editor_id: String, path: String, line: Option<u32>) -> Result<
 }
 
 #[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("Invalid URL".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let is_http = lower.starts_with("https://") || lower.starts_with("http://");
+    let host = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest.split('/').next().unwrap_or(""))
+        .unwrap_or("");
+    if !is_http || host.is_empty() {
+        return Err("Only http:// and https:// URLs can be opened in the browser".to_string());
+    }
+
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        c.arg(trimmed);
+        c
+    };
+
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", "start", "", trimmed]);
+        c
+    };
+
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    let mut cmd = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(trimmed);
+        c
+    };
+
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    spawn_reaped(cmd).map_err(|e| format!("Failed to open URL: {e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
 fn get_keep_awake_status(state: State<'_, AppState>) -> bool {
     state.keep_awake.is_enabled()
 }
@@ -1472,6 +1544,94 @@ async fn agent_observe_peer_project(
     .map_err(|e| e.to_string())?
 }
 
+#[tauri::command]
+async fn check_gh_cli_status() -> Result<GhCliStatus, String> {
+    tauri::async_runtime::spawn_blocking(probe_gh_cli_status)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_branch_pr_status(remote_url: String, branch: String) -> Result<BranchPrLookup, String> {
+    tauri::async_runtime::spawn_blocking(move || lookup_branch_pr(&remote_url, &branch))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_pr_review_discussion(
+    remote_url: String,
+    pr_number: u64,
+) -> Result<PrReviewDiscussion, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        fetch_pr_review_discussion(&remote_url, pr_number)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn reply_pr_review_thread(
+    remote_url: String,
+    thread_id: String,
+    body: String,
+) -> Result<PrReviewComment, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        reply_to_pr_review_thread(&remote_url, &thread_id, &body)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn set_pr_review_thread_resolved_cmd(
+    remote_url: String,
+    thread_id: String,
+    resolved: bool,
+) -> Result<PrReviewThreadResolvedResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        set_pr_review_thread_resolved(&remote_url, &thread_id, resolved)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn add_pr_issue_comment_cmd(
+    remote_url: String,
+    pr_number: u64,
+    body: String,
+) -> Result<PrConversationComment, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        add_pr_issue_comment(&remote_url, pr_number, &body)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn submit_pr_review_cmd(
+    remote_url: String,
+    pr_number: u64,
+    event: String,
+    body: String,
+    comments: Vec<PrNewInlineComment>,
+    commit_id: Option<String>,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        submit_pr_review(
+            &remote_url,
+            pr_number,
+            &event,
+            &body,
+            comments,
+            commit_id.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let settings = load_app_settings();
@@ -1550,6 +1710,13 @@ pub fn run() {
             get_review_diff_summary,
             get_review_file_diff,
             read_review_file_full,
+            check_gh_cli_status,
+            get_branch_pr_status,
+            get_pr_review_discussion,
+            reply_pr_review_thread,
+            set_pr_review_thread_resolved_cmd,
+            add_pr_issue_comment_cmd,
+            submit_pr_review_cmd,
             check_copilot_status,
             agent_get_session,
             agent_list_status_badges,
@@ -1570,6 +1737,7 @@ pub fn run() {
             open_in_terminal,
             detect_installed_editors,
             open_in_editor,
+            open_external_url,
             get_keep_awake_status,
             set_keep_awake,
             send_desktop_notification,

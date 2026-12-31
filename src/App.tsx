@@ -915,6 +915,10 @@ export default function App() {
                   sessionsByProject={sessionsByProject}
                   badgesByProject={badgesByProject}
                   onSnapshotUpdate={handleAgentSnapshot}
+                  prStatusEnabled={settings?.github_pr_status ?? true}
+                  prReviewPollMinutes={
+                    settings?.github_pr_review_poll_minutes ?? 10
+                  }
                   t={t}
                 />
               )}

@@ -26,6 +26,10 @@ pub struct ReviewRepoSummary {
     pub name: String,
     pub path: String,
     pub branch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_url: Option<String>,
     pub default_base_ref: String,
     pub available_refs: Vec<String>,
     pub ahead: usize,
@@ -360,7 +364,14 @@ fn count_porcelain(repo_path: &Path) -> (usize, usize) {
     (modified, untracked)
 }
 
-fn summarize_repo(id: String, name: String, path: &Path, preferred_base: Option<&str>, is_worktree: bool) -> Option<ReviewRepoSummary> {
+fn summarize_repo(
+    id: String,
+    name: String,
+    path: &Path,
+    preferred_base: Option<&str>,
+    remote_url: Option<String>,
+    is_worktree: bool,
+) -> Option<ReviewRepoSummary> {
     let probe = probe_git_repo(path);
     if !probe.is_git_repo {
         return None;
@@ -369,6 +380,9 @@ fn summarize_repo(id: String, name: String, path: &Path, preferred_base: Option<
     let available_refs = list_available_refs(path, &default_base_ref);
     let (ahead, behind) = count_ahead_behind(path, &default_base_ref);
     let (modified_count, untracked_count) = count_porcelain(path);
+    let head_sha = run_git_stdout(path, &["rev-parse", "HEAD"])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let branch = probe
         .current_branch
         .unwrap_or_else(|| "HEAD (detached)".to_string());
@@ -378,6 +392,10 @@ fn summarize_repo(id: String, name: String, path: &Path, preferred_base: Option<
         name,
         path: path.to_string_lossy().to_string(),
         branch,
+        head_sha,
+        remote_url: remote_url
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
         default_base_ref,
         available_refs,
         ahead,
@@ -409,6 +427,7 @@ pub fn list_project_repos_for_review(
     for binding in &project.repos {
         let catalog_entry = config.repos.get(&binding.repo_id);
         let preferred_base = catalog_entry.and_then(|e| e.default_branch.as_deref());
+        let remote_url = catalog_entry.and_then(|e| e.remote_url.clone());
 
         let worktree_candidate = workspace.as_ref().map(|w| w.join(&binding.repo_id));
         if let Some(wt) = worktree_candidate.filter(|p| p.exists()) {
@@ -419,6 +438,7 @@ pub fn list_project_repos_for_review(
                     binding.repo_id.clone(),
                     &canon,
                     preferred_base,
+                    remote_url.clone(),
                     true,
                 ) {
                     results.push(summary);
@@ -445,11 +465,25 @@ pub fn list_project_repos_for_review(
                         binding.repo_id.clone(),
                         &canon,
                         preferred_base,
+                        remote_url.clone(),
                         false,
                     ) {
                         results.push(summary);
                     }
                 }
+            }
+        }
+    }
+
+    // Build a lookup from canonical local path -> configured remote_url so
+    // discovered workspace repos inherit their catalog remote_url if registered.
+    let mut catalog_remote_by_path: BTreeMap<PathBuf, String> = BTreeMap::new();
+    for entry in config.repos.values() {
+        if let Some(ref url) = entry.remote_url {
+            let p = expand_tilde(Path::new(&entry.local_path));
+            if p.exists() {
+                let canon = fs::canonicalize(&p).unwrap_or(p);
+                catalog_remote_by_path.insert(canon, url.clone());
             }
         }
     }
@@ -462,7 +496,11 @@ pub fn list_project_repos_for_review(
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| project.name.clone());
-            if let Some(summary) = summarize_repo(name.clone(), name, &canon, None, false) {
+            let remote_url = catalog_remote_by_path
+                .get(&canon)
+                .cloned()
+                .or_else(|| config.repos.get(&name).and_then(|e| e.remote_url.clone()));
+            if let Some(summary) = summarize_repo(name.clone(), name, &canon, None, remote_url, false) {
                 results.push(summary);
             }
         }
@@ -473,11 +511,21 @@ pub fn list_project_repos_for_review(
                 let p = PathBuf::from(&item.folder_path);
                 let canon = fs::canonicalize(&p).unwrap_or(p);
                 if seen_paths.insert(canon.clone()) {
+                    let remote_url = catalog_remote_by_path
+                        .get(&canon)
+                        .cloned()
+                        .or_else(|| {
+                            config
+                                .repos
+                                .get(&item.folder_name)
+                                .and_then(|e| e.remote_url.clone())
+                        });
                     if let Some(summary) = summarize_repo(
                         item.folder_name.clone(),
                         item.folder_name,
                         &canon,
                         item.default_branch.as_deref(),
+                        remote_url,
                         item.is_worktree,
                     ) {
                         results.push(summary);

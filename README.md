@@ -2,7 +2,7 @@
 
 **中文** | [English](./README.en.md)
 
-> **当前版本：`v0.1.0-beta.1`** — 跨平台（**macOS / Windows / Linux**）以**项目**为核心的 AI 编程 Agent 桌面工作区。
+> **当前版本：`v0.2.0`** — 跨平台（**macOS / Windows / Linux**）以**项目**为核心的 AI 编程 Agent 桌面工作区。
 
 ---
 
@@ -82,6 +82,7 @@
 - **多模式 Diff 查看**：按项目下的仓库/Worktree 随时查看未暂存更改、已暂存更改或相对 `main`/`master` 的完整分支差异，支持 **Unified（单栏）** 与 **Split（双栏对比）** 视图，并可按需展开折叠的上下文行。
 - **从差异一键跳至完整源码**：阅读 Diff 时点击任意代码块即可直接定位到完整语法高亮源文件的对应行，无需再切去外部工具。
 - **行级评审评注队列**：支持对单行或连续多行添加 Review Comment，积攒完毕后 **一键打包发送给当前项目的 Agent 修复**，或将特定文件 Diff 转发给协作项目。
+- **GitHub PR 状态与双向 Review 同步（`gh` CLI）**：支持为仓库配置 HTTPS 远程地址（可从 `.git/config` 自动识别），自动探测本机 `gh` 已登录的 github.com / GitHub Enterprise 站点；实时展示当前分支 PR 的 **自动化检查（CI Checks）** 与 **人工审批（Human Reviews）** 状态（支持自定义待审批刷新间隔，已合并 PR 零轮询），并可在 Diff 行内直接查看/回复/Resolve 远程 PR Review 线程、发表 PR 讨论或提交完整 PR Review（Comment / Approve / Request Changes）。
 
 ### 4. 界面与使用体验
 - **17 套精选深色与浅色主题**（Helena、Catppuccin、Tokyo Night、Dracula、Rosé Pine、Gruvbox、One、Nord、Everforest、Solarized 等），零闪烁启动。
@@ -123,10 +124,10 @@ npm run tauri dev
 > 目前官方仅提供 **macOS** 打包版本（`.app` / `.dmg`）；底层基于跨平台 Tauri v2 / Rust 构建，如需 Windows 或 Linux 安装包可自行在对应平台从源码构建。
 
 ```bash
-npm run tauri build
+npm run tauri:build
 ```
 
-打包产物位于 `target/release/bundle/macos/` 与 `target/release/bundle/dmg/`。
+打包产物位于 `target/release/bundle/macos/` 与 `target/release/bundle/dmg/`（`tauri:build` 会自动启用 `--remap-path-prefix` 脱敏本机构建路径）。
 
 ---
 

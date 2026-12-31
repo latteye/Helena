@@ -15,6 +15,8 @@ export interface AppSettings {
   desktop_notifications: boolean;
   notification_sound: boolean;
   auto_keep_awake: boolean;
+  github_pr_status: boolean;
+  github_pr_review_poll_minutes: number;
 }
 
 export interface EditorInfo {
@@ -26,6 +28,7 @@ export interface EditorInfo {
 export interface RepoCatalogEntry {
   id: string;
   local_path: string;
+  remote_url?: string | null;
   default_branch?: string | null;
   description: string;
 }
@@ -264,6 +267,7 @@ export interface GitRepoProbe {
   is_git_repo: boolean;
   is_worktree: boolean;
   source_repo_path?: string | null;
+  remote_url?: string | null;
   current_branch?: string | null;
   default_branch?: string | null;
   head_commit?: string | null;
@@ -342,6 +346,7 @@ export interface WorkspaceDiscoveredRepo {
   id: string;
   folder_name: string;
   source_repo_path: string;
+  remote_url?: string | null;
   is_worktree: boolean;
   current_branch?: string | null;
   default_branch?: string | null;
@@ -415,6 +420,8 @@ export interface ReviewRepoSummary {
   name: string;
   path: string;
   branch: string;
+  head_sha?: string | null;
+  remote_url?: string | null;
   default_base_ref: string;
   available_refs: string[];
   ahead: number;
@@ -422,6 +429,154 @@ export interface ReviewRepoSummary {
   modified_count: number;
   untracked_count: number;
   is_worktree: boolean;
+}
+
+export interface GhAuthHost {
+  host: string;
+  login: string;
+  active: boolean;
+  authenticated: boolean;
+  git_protocol?: string | null;
+  scopes?: string | null;
+  token_source?: string | null;
+}
+
+export interface GhCliStatus {
+  available: boolean;
+  binary_path?: string | null;
+  version?: string | null;
+  hosts: GhAuthHost[];
+  error?: string | null;
+}
+
+export type PrCheckStatus =
+  | "passed"
+  | "pending"
+  | "failed"
+  | "neutral"
+  | "none";
+
+export interface PrCheckItem {
+  name: string;
+  workflow_name?: string | null;
+  status: PrCheckStatus;
+  conclusion?: string | null;
+  details_url?: string | null;
+}
+
+export interface PrChecksSummary {
+  status: PrCheckStatus;
+  total: number;
+  passed: number;
+  pending: number;
+  failed: number;
+  neutral: number;
+  checks: PrCheckItem[];
+}
+
+export type PrReviewStatus =
+  | "approved"
+  | "changes_requested"
+  | "commented"
+  | "pending";
+
+export interface PrReviewSummary {
+  status: PrReviewStatus;
+  review_decision?: string | null;
+  approved_by: string[];
+  changes_requested_by: string[];
+  commented_by: string[];
+  pending_reviewers: string[];
+}
+
+export interface BranchPrInfo {
+  number: number;
+  title: string;
+  url: string;
+  state: string;
+  is_draft: boolean;
+  head_ref_name: string;
+  base_ref_name: string;
+  head_ref_oid?: string | null;
+  author?: string | null;
+  updated_at?: string | null;
+  merge_state_status?: string | null;
+  checks: PrChecksSummary;
+  review: PrReviewSummary;
+}
+
+export type BranchPrLookupStatus =
+  | "found"
+  | "no_pr"
+  | "gh_missing"
+  | "host_not_authenticated"
+  | "no_remote"
+  | "detached_head"
+  | "error";
+
+export interface BranchPrLookup {
+  status: BranchPrLookupStatus;
+  host?: string | null;
+  repo_full_name?: string | null;
+  pr?: BranchPrInfo | null;
+  message?: string | null;
+}
+
+export interface PrReviewComment {
+  id: string;
+  database_id?: number | null;
+  author: string;
+  body: string;
+  created_at: string;
+  updated_at?: string | null;
+  url?: string | null;
+}
+
+export interface PrReviewThread {
+  id: string;
+  path: string;
+  line?: number | null;
+  start_line?: number | null;
+  original_line?: number | null;
+  original_start_line?: number | null;
+  diff_side: "RIGHT" | "LEFT" | string;
+  is_resolved: boolean;
+  resolved_by?: string | null;
+  is_outdated: boolean;
+  comments: PrReviewComment[];
+}
+
+export interface PrConversationComment {
+  id: string;
+  author: string;
+  body: string;
+  created_at: string;
+  url?: string | null;
+}
+
+export interface PrReviewDiscussion {
+  pr_number: number;
+  pr_node_id: string;
+  head_ref_oid?: string | null;
+  viewer_login?: string | null;
+  threads: PrReviewThread[];
+  issue_comments: PrConversationComment[];
+}
+
+export interface PrReviewThreadResolvedResult {
+  id: string;
+  is_resolved: boolean;
+  resolved_by?: string | null;
+}
+
+export type PrReviewSubmitEvent = "COMMENT" | "APPROVE" | "REQUEST_CHANGES";
+
+export interface PrNewInlineComment {
+  path: string;
+  line: number;
+  start_line?: number | null;
+  side: "RIGHT" | "LEFT" | string;
+  body: string;
 }
 
 export interface DiffFileEntry {

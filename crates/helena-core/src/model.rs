@@ -59,6 +59,8 @@ pub struct RepoCatalogEntry {
     pub id: String,
     pub local_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_branch: Option<String>,
     #[serde(default)]
     pub description: String,

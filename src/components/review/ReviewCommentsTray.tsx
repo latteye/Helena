@@ -17,6 +17,7 @@ interface Props {
   onDeleteComment: (id: string) => void;
   onClearComments: () => void;
   onSendAllComments?: () => void;
+  onSubmitToPr?: () => void;
   t: I18nStrings;
 }
 
@@ -29,6 +30,7 @@ export const ReviewCommentsTray: React.FC<Props> = React.memo(
     onDeleteComment,
     onClearComments,
     onSendAllComments,
+    onSubmitToPr,
     t,
   }) => {
     if (comments.length === 0) return null;
@@ -94,6 +96,16 @@ export const ReviewCommentsTray: React.FC<Props> = React.memo(
             >
               {t.reviewClearComments}
             </button>
+            {onSubmitToPr && (
+              <button
+                type="button"
+                onClick={onSubmitToPr}
+                className="inline-flex items-center gap-1.5 rounded-md border border-emerald-500/45 bg-emerald-600/20 px-3 py-1 text-xs font-semibold text-emerald-200 shadow-xs hover:bg-emerald-600/35 cursor-pointer"
+              >
+                <Send className="h-3.5 w-3.5" />
+                {t.prTraySubmitToPr} ({comments.length})
+              </button>
+            )}
             {onSendAllComments && (
               <button
                 type="button"

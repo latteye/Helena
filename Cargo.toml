@@ -6,10 +6,15 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.1.0-beta.1"
+version = "0.2.0"
 edition = "2021"
 authors = ["Helena Contributors"]
 license-file = "LICENSE"
+
+[profile.release]
+strip = true
+debug = false
+lto = "thin"
 
 [workspace.dependencies]
 dirs = "6"

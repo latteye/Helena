@@ -2,7 +2,7 @@
 
 [中文](./README.md) | **English**
 
-> **Status: `v0.1.0-beta.1`** — Cross-platform (**macOS, Windows, Linux**) desktop workspace for project-centric AI coding agents.
+> **Status: `v0.2.0`** — Cross-platform (**macOS, Windows, Linux**) desktop workspace for project-centric AI coding agents.
 
 ---
 
@@ -82,6 +82,7 @@ So I built Helena — a GUI workspace designed strictly around **projects**, bri
 - **Worktree Diff Viewer**: Inspect working tree, staged, or branch diffs against `main`/`master` per repository in **Unified** or side-by-side **Split** view, with expandable hidden context lines.
 - **One-Click Jump to Full File**: Jump directly from any diff hunk to the exact line in the full syntax-highlighted source file without leaving Helena.
 - **Inline Review Comment Queue**: Anchor review comments to single lines or line ranges and send all queued feedback to the project's agent in one click — or forward a file diff to a peer project.
+- **GitHub PR Status & Bidirectional Review Sync (`gh` CLI)**: Configure HTTPS remote URLs per repository (auto-detected from `.git/config`), probe authenticated `gh` hosts across github.com and GitHub Enterprise, inspect live **Automated Checks** vs. **Human Reviews** with configurable pending-review polling (zero polling on merged PRs), and read, reply, resolve/unresolve, comment, or submit full PR reviews (`COMMENT` / `APPROVE` / `REQUEST_CHANGES`) inline without leaving Helena.
 
 ### 4. Developer Ergonomics
 - **17 Curated Dark & Light Themes** (Helena, Catppuccin, Tokyo Night, Dracula, Rosé Pine, Gruvbox, One, Nord, Everforest, Solarized) with zero-flash startup.
@@ -123,10 +124,10 @@ npm run tauri dev
 > Prebuilt release bundles currently target **macOS only** (`.app` / `.dmg`). Because Helena is built on cross-platform Tauri v2 / Rust, Windows and Linux users can still build from source on their own machine if desired.
 
 ```bash
-npm run tauri build
+npm run tauri:build
 ```
 
-Bundles are output to `target/release/bundle/macos/` and `target/release/bundle/dmg/`.
+Bundles are output to `target/release/bundle/macos/` and `target/release/bundle/dmg/` (`tauri:build` automatically applies `--remap-path-prefix` to strip host build paths).
 
 ---
 

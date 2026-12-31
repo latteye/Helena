@@ -55,6 +55,7 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUSTFLAGS: --remap-path-prefix=${{ env.CARGO_HOME || '/Users/runner/.cargo' }}=/cargo --remap-path-prefix=${{ github.workspace }}=/workspace --remap-path-prefix=/Users/runner=/home
         with:
           tagName: ${{ steps.meta.outputs.tag }}
           releaseName: "Helena ${{ steps.meta.outputs.tag }}"

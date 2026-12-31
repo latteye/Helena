@@ -4,6 +4,7 @@ import {
   Check,
   CheckCircle2,
   Copy,
+  ExternalLink,
   FileUp,
   FolderGit2,
   FolderInput,
@@ -1138,11 +1139,18 @@ export function ProjectsView({
                     {catalogRepos.map((repo) => {
                       const binding = draft.repos.find((r) => r.repo_id === repo.id);
                       const active = Boolean(binding);
+                      const remoteUrl = repo.remote_url?.trim();
+                      const canOpenRemote = Boolean(
+                        remoteUrl &&
+                          (remoteUrl.toLowerCase().startsWith("https://") ||
+                            remoteUrl.toLowerCase().startsWith("http://")),
+                      );
                       return (
                         <div key={repo.id} className="inline-flex items-center gap-1">
                           <button
                             type="button"
                             onClick={() => toggleBoundRepo(repo.id)}
+                            title={remoteUrl || repo.local_path || undefined}
                             className={`rounded-md px-3 py-1.5 text-xs font-medium border transition cursor-pointer ${
                               active
                                 ? "bg-emerald-600/20 border-emerald-500/60 text-emerald-200"
@@ -1163,6 +1171,20 @@ export function ProjectsView({
                               }`}
                             >
                               {binding.instructions_only ? "inst-only" : "worktree"}
+                            </button>
+                          )}
+                          {binding && canOpenRemote && remoteUrl && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void api
+                                  .openExternalUrl(remoteUrl)
+                                  .catch((err) => onNotify(String(err), true))
+                              }
+                              title={`${t.openRemoteUrl}: ${remoteUrl}`}
+                              className="rounded p-1 border border-slate-800 bg-slate-950 text-sky-400 hover:text-sky-300 hover:border-sky-500/50 cursor-pointer"
+                            >
+                              <ExternalLink className="w-3 h-3" />
                             </button>
                           )}
                         </div>

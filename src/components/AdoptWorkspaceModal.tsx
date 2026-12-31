@@ -549,6 +549,11 @@ export function AdoptWorkspaceModal({
                           <div className="text-[11px] font-mono text-slate-400 truncate mt-0.5">
                             {r.source_repo_path}
                           </div>
+                          {r.remote_url && (
+                            <div className="text-[11px] font-mono text-sky-400/90 truncate">
+                              {r.remote_url}
+                            </div>
+                          )}
                         </div>
                       </label>
                     ))}

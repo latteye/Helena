@@ -62,6 +62,7 @@ fn store_resolves_three_layer_instructions_and_rejects_traversal() {
         .upsert_repo(RepoCatalogEntry {
             id: "backend-api".into(),
             local_path: "/tmp/backend-api".into(),
+            remote_url: None,
             default_branch: Some("main".into()),
             description: "API service".into(),
         })
@@ -331,6 +332,7 @@ fn git_worktrees_create_preserve_and_detect_conflicts() {
         .upsert_repo(RepoCatalogEntry {
             id: "app".into(),
             local_path: source_repo.to_string_lossy().to_string(),
+            remote_url: None,
             default_branch: None,
             description: String::new(),
         })
@@ -1479,4 +1481,78 @@ fn mcp_packages_crud_import_and_safe_merge_sync() {
     // 7. Deleting an MCP package detaches it from projects referencing it
     store.delete_mcp("docs").unwrap();
     assert!(store.get_project("mcp-proj").unwrap().mcps.is_empty());
+}
+
+#[test]
+fn repo_catalog_remote_url_validation_persistence_and_git_detection() {
+    let tmp = TempDir::new().unwrap();
+    let store = HelenaStore::open_or_init(tmp.path().join("lib")).unwrap();
+    let repo_dir = tmp.path().join("sample-repo");
+    init_git_repo(&repo_dir, "main");
+
+    // Configure an SSH origin remote and confirm probe_git_repo detects a clean HTTPS URL
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(&repo_dir)
+        .args(["remote", "add", "origin", "git@github.com:example/sample-repo.git"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let probe = helena_core::git::probe_git_repo(&repo_dir);
+    assert!(probe.is_git_repo);
+    assert_eq!(
+        probe.remote_url.as_deref(),
+        Some("https://github.com/example/sample-repo")
+    );
+
+    // Valid HTTPS URL persists cleanly
+    let saved = store
+        .upsert_repo(RepoCatalogEntry {
+            id: "sample-repo".into(),
+            local_path: repo_dir.to_string_lossy().to_string(),
+            remote_url: Some("  https://github.com/example/sample-repo  ".into()),
+            default_branch: Some("main".into()),
+            description: "Sample".into(),
+        })
+        .unwrap();
+    assert_eq!(
+        saved.remote_url.as_deref(),
+        Some("https://github.com/example/sample-repo")
+    );
+    let reloaded = store.load_config().unwrap();
+    assert_eq!(
+        reloaded.repos["sample-repo"].remote_url.as_deref(),
+        Some("https://github.com/example/sample-repo")
+    );
+
+    // Blank remote_url normalizes to None
+    let cleared = store
+        .upsert_repo(RepoCatalogEntry {
+            id: "sample-repo".into(),
+            local_path: repo_dir.to_string_lossy().to_string(),
+            remote_url: Some("   ".into()),
+            default_branch: Some("main".into()),
+            description: "Sample".into(),
+        })
+        .unwrap();
+    assert_eq!(cleared.remote_url, None);
+
+    // Unsafe or malformed schemes are rejected
+    for bad in [
+        "javascript:alert(1)",
+        "file:///etc/passwd",
+        "not-a-url",
+        "https://",
+        "https://github.com/org/repo with spaces",
+    ] {
+        let res = store.upsert_repo(RepoCatalogEntry {
+            id: "bad-repo".into(),
+            local_path: repo_dir.to_string_lossy().to_string(),
+            remote_url: Some(bad.into()),
+            default_branch: None,
+            description: String::new(),
+        });
+        assert!(res.is_err(), "expected error for remote_url={bad}");
+    }
 }

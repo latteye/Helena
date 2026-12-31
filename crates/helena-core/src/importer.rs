@@ -1079,6 +1079,7 @@ fn discover_ai_config_repos(root: &Path) -> Result<Vec<RepoCatalogEntry>> {
         repos.push(RepoCatalogEntry {
             id,
             local_path,
+            remote_url: None,
             default_branch: None,
             description: String::new(),
         });

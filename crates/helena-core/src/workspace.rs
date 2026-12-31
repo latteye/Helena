@@ -48,6 +48,8 @@ pub struct WorkspaceDiscoveredRepo {
     pub id: String,
     pub folder_name: String,
     pub source_repo_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_url: Option<String>,
     pub is_worktree: bool,
     pub current_branch: Option<String>,
     pub default_branch: Option<String>,
@@ -189,6 +191,7 @@ pub fn scan_existing_workspace(
                 id,
                 folder_name: d.folder_name,
                 source_repo_path: d.source_repo_path,
+                remote_url: d.remote_url,
                 is_worktree: d.is_worktree,
                 current_branch: d.current_branch,
                 default_branch: d.default_branch,
@@ -210,6 +213,7 @@ pub fn scan_existing_workspace(
                 id: id.clone(),
                 folder_name: repo_name.clone(),
                 source_repo_path: repo_path.trim().to_string(),
+                remote_url: None,
                 is_worktree: false,
                 current_branch: None,
                 default_branch: None,
@@ -612,8 +616,11 @@ pub fn adopt_existing_workspace(
             store.upsert_repo(RepoCatalogEntry {
                 id: repo.id.clone(),
                 local_path: repo.source_repo_path.clone(),
+                remote_url: existing
+                    .and_then(|e| e.remote_url.clone())
+                    .or_else(|| repo.remote_url.clone()),
                 default_branch: repo.default_branch.clone(),
-                description: String::new(),
+                description: existing.map(|e| e.description.clone()).unwrap_or_default(),
             })?;
             report.registered_repos.push(repo.id.clone());
         }

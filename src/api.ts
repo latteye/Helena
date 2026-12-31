@@ -8,6 +8,13 @@ import type {
   AiConfigImportReport,
   AiConfigScanResult,
   AppSettings,
+  BranchPrLookup,
+  PrConversationComment,
+  PrNewInlineComment,
+  PrReviewComment,
+  PrReviewDiscussion,
+  PrReviewSubmitEvent,
+  PrReviewThreadResolvedResult,
   CopilotAccountUsage,
   EditorInfo,
   CopilotBinaryStatus,
@@ -15,6 +22,7 @@ import type {
   EffectiveInstructionPreview,
   FileDiffDetail,
   FullFileContent,
+  GhCliStatus,
   GitRepoProbe,
   InstructionBatchImportReport,
   InstructionDoc,
@@ -276,6 +284,54 @@ export const api = {
       mode,
     }),
 
+  // GitHub CLI (`gh`) & PR Status / Review Sync
+  checkGhCliStatus: () => invoke<GhCliStatus>("check_gh_cli_status"),
+  getBranchPrStatus: (remoteUrl: string, branch: string) =>
+    invoke<BranchPrLookup>("get_branch_pr_status", { remoteUrl, branch }),
+  getPrReviewDiscussion: (remoteUrl: string, prNumber: number) =>
+    invoke<PrReviewDiscussion>("get_pr_review_discussion", {
+      remoteUrl,
+      prNumber,
+    }),
+  replyPrReviewThread: (remoteUrl: string, threadId: string, body: string) =>
+    invoke<PrReviewComment>("reply_pr_review_thread", {
+      remoteUrl,
+      threadId,
+      body,
+    }),
+  setPrReviewThreadResolved: (
+    remoteUrl: string,
+    threadId: string,
+    resolved: boolean,
+  ) =>
+    invoke<PrReviewThreadResolvedResult>("set_pr_review_thread_resolved_cmd", {
+      remoteUrl,
+      threadId,
+      resolved,
+    }),
+  addPrIssueComment: (remoteUrl: string, prNumber: number, body: string) =>
+    invoke<PrConversationComment>("add_pr_issue_comment_cmd", {
+      remoteUrl,
+      prNumber,
+      body,
+    }),
+  submitPrReview: (
+    remoteUrl: string,
+    prNumber: number,
+    event: PrReviewSubmitEvent,
+    body: string,
+    comments: PrNewInlineComment[],
+    commitId?: string | null,
+  ) =>
+    invoke<void>("submit_pr_review_cmd", {
+      remoteUrl,
+      prNumber,
+      event,
+      body,
+      comments,
+      commitId: commitId ?? null,
+    }),
+
   // ACP Agent Hub & Peer Collaboration
   checkCopilotStatus: () =>
     invoke<CopilotBinaryStatus>("check_copilot_status"),
@@ -352,6 +408,8 @@ export const api = {
     invoke<EditorInfo[]>("detect_installed_editors"),
   openInEditor: (editorId: string, path: string, line?: number | null) =>
     invoke<void>("open_in_editor", { editorId, path, line: line ?? null }),
+  openExternalUrl: (url: string) =>
+    invoke<void>("open_external_url", { url }),
   getKeepAwakeStatus: () => invoke<boolean>("get_keep_awake_status"),
   setKeepAwake: (enabled: boolean) =>
     invoke<boolean>("set_keep_awake", { enabled }),

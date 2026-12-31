@@ -284,6 +284,8 @@ pub struct GitRepoProbe {
     pub is_git_repo: bool,
     pub is_worktree: bool,
     pub source_repo_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_url: Option<String>,
     pub current_branch: Option<String>,
     pub default_branch: Option<String>,
     pub head_commit: Option<String>,
@@ -295,6 +297,8 @@ pub struct DiscoveredWorkspaceRepo {
     pub folder_name: String,
     pub folder_path: String,
     pub source_repo_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_url: Option<String>,
     pub is_worktree: bool,
     pub current_branch: Option<String>,
     pub default_branch: Option<String>,
@@ -312,6 +316,7 @@ pub fn probe_git_repo(path: impl AsRef<Path>) -> GitRepoProbe {
         is_git_repo: false,
         is_worktree: false,
         source_repo_path: None,
+        remote_url: None,
         current_branch: None,
         default_branch: None,
         head_commit: None,
@@ -356,6 +361,7 @@ pub fn probe_git_repo(path: impl AsRef<Path>) -> GitRepoProbe {
         canonical_or_self(&expanded)
     };
     probe.source_repo_path = Some(source_path.to_string_lossy().to_string());
+    probe.remote_url = fast_origin_remote_url(&canonical_common);
     probe.current_branch = current_branch;
     probe.head_commit = head_commit;
     probe.dirty = dirty;
@@ -461,6 +467,7 @@ pub fn scan_workspace_git_dirs(workspace_dir: &Path) -> Result<Vec<DiscoveredWor
             folder_name: name,
             folder_path: path.to_string_lossy().to_string(),
             source_repo_path,
+            remote_url: probe.remote_url,
             is_worktree: probe.is_worktree,
             current_branch: probe.current_branch,
             default_branch: probe.default_branch,
@@ -719,4 +726,147 @@ fn run_git(cwd: Option<&Path>, args: &[&str]) -> Result<String> {
         }));
     }
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+/// Normalize a Git remote URL (HTTPS, HTTP, SSH, or SCP-style `git@host:org/repo.git`)
+/// into a clean HTTPS repository URL without credentials or a trailing `.git` suffix.
+pub fn normalize_remote_url_to_https(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("http://") {
+        let scheme_len = if lower.starts_with("https://") { 8 } else { 7 };
+        let scheme = &lower[..scheme_len];
+        let rest = &trimmed[scheme_len..];
+        let (authority, path) = match rest.split_once('/') {
+            Some((a, p)) => (a, p),
+            None => (rest, ""),
+        };
+        let host = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
+        if host.is_empty() {
+            return None;
+        }
+        let clean_path = strip_git_suffix_and_slashes(path);
+        return if clean_path.is_empty() {
+            Some(format!("{scheme}{host}"))
+        } else {
+            Some(format!("{scheme}{host}/{clean_path}"))
+        };
+    }
+
+    if lower.starts_with("ssh://") {
+        let rest = &trimmed[6..];
+        let (authority, path) = rest.split_once('/')?;
+        let host_port = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
+        let host = host_port.split(':').next().unwrap_or("");
+        let clean_path = strip_git_suffix_and_slashes(path);
+        if host.is_empty() || clean_path.is_empty() {
+            return None;
+        }
+        return Some(format!("https://{host}/{clean_path}"));
+    }
+
+    // SCP-like syntax: git@github.com:owner/repo.git
+    if !trimmed.contains("://") {
+        if let Some((_, after_at)) = trimmed.split_once('@') {
+            if let Some((host, path)) = after_at.split_once(':') {
+                let clean_path = strip_git_suffix_and_slashes(path);
+                if !host.is_empty() && !clean_path.is_empty() {
+                    return Some(format!("https://{host}/{clean_path}"));
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn strip_git_suffix_and_slashes(path: &str) -> &str {
+    let trimmed = path.trim_matches('/');
+    trimmed.strip_suffix(".git").unwrap_or(trimmed).trim_end_matches('/')
+}
+
+/// Fast zero-subprocess lookup of the repository's remote URL from `<common_dir>/config`.
+/// Prefers `[remote "origin"]`, falling back to the first `[remote "..."]` section.
+fn fast_origin_remote_url(common_dir: &Path) -> Option<String> {
+    let content = fs::read_to_string(common_dir.join("config")).ok()?;
+    let mut current_remote: Option<String> = None;
+    let mut fallback_url: Option<String> = None;
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let inner = line[1..line.len() - 1].trim();
+            current_remote = parse_remote_section_name(inner);
+            continue;
+        }
+        if let Some(remote_name) = current_remote.as_deref() {
+            if let Some((key, val)) = line.split_once('=') {
+                if key.trim().eq_ignore_ascii_case("url") {
+                    let url_val = val.trim().trim_matches('"');
+                    if let Some(normalized) = normalize_remote_url_to_https(url_val) {
+                        if remote_name == "origin" {
+                            return Some(normalized);
+                        }
+                        if fallback_url.is_none() {
+                            fallback_url = Some(normalized);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fallback_url
+}
+
+fn parse_remote_section_name(header_inner: &str) -> Option<String> {
+    let rest = header_inner
+        .strip_prefix("remote")
+        .or_else(|| {
+            if header_inner.len() >= 6 && header_inner[..6].eq_ignore_ascii_case("remote") {
+                Some(&header_inner[6..])
+            } else {
+                None
+            }
+        })?;
+    let trimmed = rest.trim();
+    if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
+        Some(trimmed[1..trimmed.len() - 1].to_string())
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_remote_url_to_https;
+
+    #[test]
+    fn normalizes_common_git_remote_formats_to_https() {
+        assert_eq!(
+            normalize_remote_url_to_https("https://github.com/org/repo.git").as_deref(),
+            Some("https://github.com/org/repo")
+        );
+        assert_eq!(
+            normalize_remote_url_to_https("https://token@github.com/org/repo/").as_deref(),
+            Some("https://github.com/org/repo")
+        );
+        assert_eq!(
+            normalize_remote_url_to_https("git@github.com:org/repo.git").as_deref(),
+            Some("https://github.com/org/repo")
+        );
+        assert_eq!(
+            normalize_remote_url_to_https("ssh://git@git.example.com:2222/team/service.git")
+                .as_deref(),
+            Some("https://git.example.com/team/service")
+        );
+        assert_eq!(normalize_remote_url_to_https("/local/bare/repo.git"), None);
+        assert_eq!(normalize_remote_url_to_https(""), None);
+    }
 }

@@ -76,6 +76,8 @@ interface Props {
   sessionsByProject: Record<string, AgentSessionSnapshot>;
   badgesByProject: Record<string, ProjectAgentStatusBadge>;
   onSnapshotUpdate: (snap: AgentSessionSnapshot) => void;
+  prStatusEnabled?: boolean;
+  prReviewPollMinutes?: number;
   t: I18nStrings;
 }
 
@@ -171,6 +173,8 @@ export const WorkspaceView: React.FC<Props> = ({
   sessionsByProject,
   badgesByProject,
   onSnapshotUpdate,
+  prStatusEnabled = true,
+  prReviewPollMinutes = 10,
   t,
 }) => {
   const project: ProjectProfile | null = useMemo(() => {
@@ -2988,6 +2992,8 @@ export const WorkspaceView: React.FC<Props> = ({
                 t={t}
                 compact={layoutMode === "split"}
                 refreshSignal={reviewRefreshTick}
+                prStatusEnabled={prStatusEnabled}
+                prReviewPollMinutes={prReviewPollMinutes}
                 onAskAgent={handleAskFromReview}
                 onSendDiffToPeer={
                   otherProjects.length > 0 ? handleSendDiffToPeer : undefined

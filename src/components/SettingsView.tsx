@@ -1,13 +1,20 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  AlertCircle,
   Bell,
   Check,
+  CheckCircle2,
   Coffee,
   FolderOpen,
+  GitPullRequest,
+  Globe,
+  Loader2,
   Moon,
   Palette,
+  RefreshCw,
   Save,
   Sun,
+  Terminal,
   Volume2,
 } from "lucide-react";
 import type { DirtyGuardRegistration } from "../App";
@@ -20,6 +27,7 @@ import {
 } from "../themes";
 import type {
   AppSettings,
+  GhCliStatus,
   LanguageSetting,
   LibrarySnapshot,
   SyncMode,
@@ -55,10 +63,37 @@ export function SettingsView({
   const [autoKeepAwake, setAutoKeepAwake] = useState<boolean>(
     settings.auto_keep_awake ?? false,
   );
+  const [githubPrStatus, setGithubPrStatus] = useState<boolean>(
+    settings.github_pr_status ?? true,
+  );
+  const [githubPrReviewPollMinutes, setGithubPrReviewPollMinutes] =
+    useState<number>(settings.github_pr_review_poll_minutes ?? 10);
+  const [ghStatus, setGhStatus] = useState<GhCliStatus | null>(null);
+  const [probingGh, setProbingGh] = useState<boolean>(false);
   const [themeFilter, setThemeFilter] = useState<"all" | ThemeBase>("all");
   const [defaultSyncMode, setDefaultSyncMode] = useState<SyncMode>(
     snapshot.config.default_sync_mode,
   );
+
+  const probeGh = useCallback(async () => {
+    setProbingGh(true);
+    try {
+      const status = await api.checkGhCliStatus();
+      setGhStatus(status);
+    } catch (err) {
+      setGhStatus({
+        available: false,
+        hosts: [],
+        error: String(err),
+      });
+    } finally {
+      setProbingGh(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void probeGh();
+  }, [probeGh]);
 
   useEffect(() => {
     setLibraryPath(settings.library_path);
@@ -67,6 +102,8 @@ export function SettingsView({
     setDesktopNotifications(settings.desktop_notifications ?? true);
     setNotificationSound(settings.notification_sound ?? true);
     setAutoKeepAwake(settings.auto_keep_awake ?? false);
+    setGithubPrStatus(settings.github_pr_status ?? true);
+    setGithubPrReviewPollMinutes(settings.github_pr_review_poll_minutes ?? 10);
   }, [
     settings.library_path,
     settings.language,
@@ -74,6 +111,8 @@ export function SettingsView({
     settings.desktop_notifications,
     settings.notification_sound,
     settings.auto_keep_awake,
+    settings.github_pr_status,
+    settings.github_pr_review_poll_minutes,
   ]);
 
   useEffect(() => {
@@ -111,6 +150,10 @@ export function SettingsView({
     try {
       const trimmedLibrary = libraryPath.trim() || settings.library_path;
       const libraryChanged = trimmedLibrary !== settings.library_path;
+      const clampedPollMinutes = Math.min(
+        1440,
+        Math.max(5, Number(githubPrReviewPollMinutes) || 10),
+      );
       const nextSettings: AppSettings = {
         library_path: trimmedLibrary,
         language,
@@ -118,6 +161,8 @@ export function SettingsView({
         desktop_notifications: desktopNotifications,
         notification_sound: notificationSound,
         auto_keep_awake: autoKeepAwake,
+        github_pr_status: githubPrStatus,
+        github_pr_review_poll_minutes: clampedPollMinutes,
       };
       await api.updateAppSettings(nextSettings);
       if (!libraryChanged) {
@@ -146,6 +191,9 @@ export function SettingsView({
     desktopNotifications !== (settings.desktop_notifications ?? true) ||
     notificationSound !== (settings.notification_sound ?? true) ||
     autoKeepAwake !== (settings.auto_keep_awake ?? false) ||
+    githubPrStatus !== (settings.github_pr_status ?? true) ||
+    githubPrReviewPollMinutes !==
+      (settings.github_pr_review_poll_minutes ?? 10) ||
     defaultSyncMode !== snapshot.config.default_sync_mode;
 
   const dirtyHandlersRef = useRef<DirtyGuardRegistration>({
@@ -453,6 +501,205 @@ export function SettingsView({
                 </div>
               </div>
             </label>
+          </div>
+
+          {/* GitHub CLI (`gh`) & PR Status Integration */}
+          <div className="pt-4 border-t border-slate-800 space-y-3">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-100 flex items-center gap-2">
+                  <GitPullRequest className="w-4 h-4 text-indigo-400" />
+                  {t.githubCliTitle}
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  {t.githubCliSubtitle}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => void probeGh()}
+                disabled={probingGh}
+                className="shrink-0 inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-800 hover:bg-slate-700 disabled:opacity-60 px-2.5 py-1.5 text-xs text-slate-200 cursor-pointer"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${probingGh ? "animate-spin" : ""}`}
+                />
+                {t.ghRedetect}
+              </button>
+            </div>
+
+            <label className="flex items-start gap-3 rounded-lg border border-slate-800 bg-slate-950/50 p-3 cursor-pointer hover:border-slate-700">
+              <input
+                type="checkbox"
+                checked={githubPrStatus}
+                onChange={(e) => setGithubPrStatus(e.target.checked)}
+                className="mt-0.5 rounded border-slate-600 bg-slate-900 accent-indigo-500"
+              />
+              <div className="min-w-0 flex-1">
+                <div className="text-xs font-medium text-slate-200">
+                  {t.githubPrStatusLabel}
+                </div>
+                <div className="text-[11px] text-slate-400 mt-0.5">
+                  {t.githubPrStatusHint}
+                </div>
+              </div>
+            </label>
+
+            <div
+              className={`rounded-lg border border-slate-800 bg-slate-950/50 p-3 space-y-2 transition ${
+                githubPrStatus ? "" : "opacity-55"
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label
+                  htmlFor="gh-pr-review-poll-select"
+                  className="text-xs font-medium text-slate-200"
+                >
+                  {t.githubPrReviewPollLabel}
+                </label>
+                <select
+                  id="gh-pr-review-poll-select"
+                  value={githubPrReviewPollMinutes}
+                  disabled={!githubPrStatus}
+                  onChange={(e) =>
+                    setGithubPrReviewPollMinutes(Number(e.target.value))
+                  }
+                  className="rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100 focus:border-indigo-500 focus:outline-none disabled:cursor-not-allowed"
+                >
+                  <option value={5}>{t.ghInterval5m}</option>
+                  <option value={10}>{t.ghInterval10m}</option>
+                  <option value={15}>{t.ghInterval15m}</option>
+                  <option value={30}>{t.ghInterval30m}</option>
+                  <option value={60}>{t.ghInterval1h}</option>
+                  <option value={120}>{t.ghInterval2h}</option>
+                  <option value={180}>{t.ghInterval3h}</option>
+                  <option value={360}>{t.ghInterval6h}</option>
+                  <option value={720}>{t.ghInterval12h}</option>
+                  <option value={1440}>{t.ghInterval24h}</option>
+                </select>
+              </div>
+              <p className="text-[11px] text-slate-400">
+                {t.githubPrReviewPollHint}
+              </p>
+            </div>
+
+            <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3 space-y-2.5">
+              {probingGh && !ghStatus ? (
+                <div className="flex items-center gap-2 text-xs text-slate-400">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-400" />
+                  <span>{t.ghDetecting}</span>
+                </div>
+              ) : ghStatus ? (
+                <>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <Terminal className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                      <span className="text-xs font-medium text-slate-200">
+                        GitHub CLI (`gh`)
+                      </span>
+                      {ghStatus.available ? (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 border border-emerald-500/30 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
+                          <CheckCircle2 className="w-3 h-3" />
+                          {t.ghInstalled}
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 border border-amber-500/30 px-2 py-0.5 text-[10px] font-medium text-amber-300">
+                          <AlertCircle className="w-3 h-3" />
+                          {t.ghNotInstalled}
+                        </span>
+                      )}
+                    </div>
+                    {ghStatus.version && (
+                      <span className="font-mono text-[11px] text-slate-400">
+                        {ghStatus.version}
+                      </span>
+                    )}
+                  </div>
+
+                  {ghStatus.binary_path && (
+                    <div className="font-mono text-[11px] text-slate-500 truncate">
+                      {ghStatus.binary_path}
+                    </div>
+                  )}
+
+                  {!ghStatus.available ? (
+                    <p className="text-[11px] text-slate-400">
+                      {t.ghInstallHint}
+                    </p>
+                  ) : (
+                    <div className="pt-2 border-t border-slate-800/80 space-y-2">
+                      <div className="text-[11px] font-medium text-slate-300 flex items-center gap-1.5">
+                        <Globe className="w-3.5 h-3.5 text-indigo-400" />
+                        <span>
+                          {t.ghHostsTitle} ({ghStatus.hosts.length})
+                        </span>
+                      </div>
+                      {ghStatus.hosts.length === 0 ? (
+                        <p className="text-[11px] text-slate-400">
+                          {t.ghNoHosts}
+                        </p>
+                      ) : (
+                        <div className="space-y-1.5">
+                          {ghStatus.hosts.map((h, idx) => (
+                            <div
+                              key={`${h.host}-${h.login}-${idx}`}
+                              className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-slate-800 bg-slate-900/70 px-2.5 py-1.5 text-xs"
+                            >
+                              <div className="flex flex-wrap items-center gap-2 min-w-0">
+                                <span
+                                  className={`h-2 w-2 rounded-full shrink-0 ${
+                                    h.authenticated
+                                      ? "bg-emerald-400"
+                                      : "bg-rose-400"
+                                  }`}
+                                />
+                                <span className="font-mono text-slate-100 font-medium">
+                                  {h.host}
+                                </span>
+                                {h.login && (
+                                  <span className="font-mono text-[11px] text-indigo-300">
+                                    @{h.login}
+                                  </span>
+                                )}
+                                {h.git_protocol && (
+                                  <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
+                                    {h.git_protocol}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="flex items-center gap-1.5">
+                                {h.authenticated ? (
+                                  <span
+                                    className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                                      h.active
+                                        ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
+                                        : "bg-slate-800 text-slate-400 border border-slate-700"
+                                    }`}
+                                  >
+                                    {h.active
+                                      ? t.ghHostActive
+                                      : t.ghHostInactive}
+                                  </span>
+                                ) : (
+                                  <span className="rounded-full bg-rose-500/15 border border-rose-500/30 px-2 py-0.5 text-[10px] font-medium text-rose-300">
+                                    {t.ghHostAuthError}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                      {ghStatus.error && (
+                        <p className="text-[11px] text-rose-300 font-mono break-all">
+                          {ghStatus.error}
+                        </p>
+                      )}
+                    </div>
+                  )}
+                </>
+              ) : null}
+            </div>
           </div>
 
           <button

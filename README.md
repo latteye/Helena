@@ -2,7 +2,7 @@
 
 **中文** | [English](./README.en.md)
 
-> **当前版本：`v0.2.0`** — 跨平台（**macOS / Windows / Linux**）以**项目**为核心的 AI 编程 Agent 桌面工作区。
+> **当前版本：`v0.3.0`** — 跨平台（**macOS / Windows / Linux**）以**项目**为核心的 AI 编程 Agent 桌面工作区。更新日志详见 [`CHANGELOG.md`](./CHANGELOG.md)。
 
 ---
 
@@ -64,19 +64,25 @@
 ### 2. 实时 Agent 对话工作区（GitHub Copilot CLI via ACP）
 > 当前版本聚焦深度打磨 **GitHub Copilot CLI（ACP 协议）**，后续再视实际需要决定是否扩展其他 Agent。
 
+- **单项目多标签页并行工作台（Multi-Tab Workspace）**
+  - 同一个项目下可同时打开多个标签页并行推进不同任务：每个标签页拥有独立的 **ACP Agent 会话**、独立的 **Code Review 窗口** 与独立的 **内嵌终端作用域**，切换标签页不丢失上下文与终端进程。
+  - 支持右键菜单或双击内联重命名标签页；支持快捷键 **`Cmd/Ctrl+T` 新建标签页**、**`Cmd/Ctrl+W` 关闭当前标签页（关闭前强制二次确认，防止误关多标签）**，窗口关闭调整为 `Cmd+Shift+W`。
 - **灵活的富内容流式展现**
   - 完整流式 Markdown 渲染、多语言语法高亮代码块、**Mermaid 流程图/架构图** 渲染。
   - 支持在对话流中直接嵌入 **沙盒隔离的交互式 HTML 产物预览**（带全屏弹窗查看），解决终端下无法直接展示富交互内容的问题。
-- **高效输入框与实时控制**
-  - `/slash` 斜杠命令与已选 Skill 自动补全、`@file` 工作区文件引用、截图与文件附件上传。
-  - 实时切换 **模型（Model）** 与 **思考深度（Reasoning / Thinking Effort）**，内置 Copilot 账号 **用量/配额（Usage / Quota）** 面板。
-  - 支持在 Agent 运行时排入后续提示词（Follow-up Queue），每条消息均支持鼠标自由选区复制与一键整段复制。
+- **高效输入框、快捷模型切换与多账号支持**
+  - `/slash` 斜杠命令与已选 Skill 自动补全、`@file` 工作区文件引用、截图与文件附件上传；适配 CJK 中文输入法回车上屏防误发送。
+  - 输入框底部常驻显示当前 **模型（Model）** 与 **思考深度（Thinking Effort）** 并支持点击快速切换；内置 Copilot 账号 **用量/配额（Usage / Quota）** 面板，支持 **多 GitHub Copilot 账号切换**（全局默认 + 单项目独立覆盖 + 对话中即时切换）。
+  - 无硬性 10 分钟超时截断的长任务 ACP 执行机制，支持在 Agent 运行时排入后续提示词（Follow-up Queue），每条消息均支持自由选区与一键复制。
+- **内嵌 PTY 终端与跨平台外部终端配置**
+  - 内置基于 `portable-pty` + `xterm.js` 的交互式终端，自适应布局：仅对话模式下占右侧一半，分屏/Code Review 模式下停靠在代码评审下方并支持拖拽调节比例。
+  - 设置页提供按操作系统适配的外部终端选择（macOS 支持系统终端 / Kitty / iTerm2，并预留 Windows / Linux 终端扩展模型）。
 - **会话历史、断点恢复与跨项目搜索**
   - 本地缓存预览瞬时打开，针对超长对话优化了流式 `session/load` 恢复机制。
   - 支持会话内查找（`Cmd/Ctrl+F`）以及 **跨项目历史会话全文搜索**。
 - **跨项目协作（Peer Collaboration）与 Attention Inbox**
   - 每个项目可独立配置隐私策略（`allow_observe` 允许被观察 / `allow_message` 允许接收协作消息）。
-  - 自动挂载本地 Peer Bridge MCP，让运行中的项目 Agent 可以直接查询兄弟项目进度、注入上下文或发起跨项目协作请求；重要等待与通知统一汇总到 **Attention Inbox**。
+  - 自动挂载本地 Peer Bridge MCP，让运行中的项目 Agent 可以直接查询兄弟项目进度、注入上下文或发起跨项目协作请求；重要等待与通知统一汇总到 **Attention Inbox**，点击可直达对应项目与标签页。
 
 ### 3. 内置 Git Code Review
 - **多模式 Diff 查看**：按项目下的仓库/Worktree 随时查看未暂存更改、已暂存更改或相对 `main`/`master` 的完整分支差异，支持 **Unified（单栏）** 与 **Split（双栏对比）** 视图，并可按需展开折叠的上下文行。
@@ -95,8 +101,8 @@
 
 Helena 基于 **Tauri v2** 构建（Rust 核心引擎 + 系统原生 WebView，跨平台、低内存占用）：
 
-- `crates/helena-core` — 纯 Rust 核心库，负责本地资产库存储、`ai-config` 导入器、跨平台安全同步引擎、Git Worktree 与 Diff 引擎，以及模块化的 ACP 运行时（`acp/{mod,types,process,protocol,history,quota,peer_bridge}.rs`）。
-- `src-tauri` — 轻量级 Tauri v2 桌面桥接层，提供强类型 IPC 命令与原生系统对话框。
+- `crates/helena-core` — 纯 Rust 核心库，负责本地资产库存储、`ai-config` 导入器、跨平台安全同步引擎、Git Worktree 与 Diff 引擎，以及模块化的 ACP 运行时（`acp/{mod,types,process,protocol,history,quota,accounts,peer_bridge}.rs`）。
+- `src-tauri` — 轻量级 Tauri v2 桌面桥接层，提供强类型 IPC 命令、内嵌 PTY 终端管理器（`terminal.rs`）、原生菜单快捷键与系统对话框。
 - `src` — React 19 + TypeScript + Tailwind CSS v4 + Vite 桌面前端界面。
 
 ---

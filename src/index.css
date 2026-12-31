@@ -1,0 +1,283 @@
+@import "tailwindcss";
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    overflow: hidden;
+    background-color: var(--color-slate-950);
+    color: var(--color-slate-100);
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--color-slate-700) transparent;
+  }
+}
+
+/* Ensure semantic status colors stay high-contrast (WCAG AA) on ALL light developer palettes,
+   including warm/tinted canvases such as Solarized Light, Gruvbox Light, and Tokyo Night Light. */
+:root[data-theme-base="light"] {
+  --color-emerald-50: #022c22;
+  --color-emerald-100: #023e2e;
+  --color-emerald-200: #024532;
+  --color-emerald-300: #03503b;
+  --color-emerald-400: #046c4e;
+  --color-emerald-500: #059669;
+  --color-emerald-600: #047857;
+  --color-emerald-900: #a7f3d0;
+  --color-emerald-950: #d1fae5;
+
+  --color-amber-50: #451a03;
+  --color-amber-100: #5c2408;
+  --color-amber-200: #6e2b0a;
+  --color-amber-300: #7c320d;
+  --color-amber-400: #92400e;
+  --color-amber-500: #92400e;
+  --color-amber-600: #78350f;
+  --color-amber-900: #fde68a;
+  --color-amber-950: #fef3c7;
+
+  --color-rose-50: #4c0519;
+  --color-rose-100: #6f0e2b;
+  --color-rose-200: #780e2d;
+  --color-rose-300: #8a1034;
+  --color-rose-400: #be123c;
+  --color-rose-500: #e11d48;
+  --color-rose-600: #be123c;
+  --color-rose-900: #fecdd3;
+  --color-rose-950: #ffe4e6;
+
+  --color-sky-50: #082f49;
+  --color-sky-100: #083352;
+  --color-sky-200: #0a4168;
+  --color-sky-300: #0c4e7c;
+  --color-sky-400: #0369a1;
+  --color-sky-500: #0284c7;
+  --color-sky-600: #0369a1;
+  --color-sky-900: #bae6fd;
+  --color-sky-950: #e0f2fe;
+}
+
+/* Markdown preview typography */
+.helena-md h1 {
+  font-size: 1.25rem;
+  font-weight: 700;
+  margin-top: 1rem;
+  margin-bottom: 0.5rem;
+  padding-bottom: 0.25rem;
+  border-bottom: 1px solid var(--color-slate-800);
+  color: var(--color-slate-100);
+}
+.helena-md h1:first-child,
+.helena-md h2:first-child,
+.helena-md h3:first-child {
+  margin-top: 0;
+}
+.helena-md h2 {
+  font-size: 1.05rem;
+  font-weight: 600;
+  margin-top: 0.9rem;
+  margin-bottom: 0.4rem;
+  color: var(--color-slate-100);
+}
+.helena-md h3 {
+  font-size: 0.92rem;
+  font-weight: 600;
+  margin-top: 0.75rem;
+  margin-bottom: 0.3rem;
+  color: var(--color-slate-200);
+}
+.helena-md h4,
+.helena-md h5,
+.helena-md h6 {
+  font-size: 0.85rem;
+  font-weight: 600;
+  margin-top: 0.65rem;
+  margin-bottom: 0.25rem;
+  color: var(--color-slate-200);
+}
+.helena-md p {
+  margin-bottom: 0.55rem;
+  line-height: 1.65;
+  color: var(--color-slate-200);
+}
+.helena-md ul,
+.helena-md ol {
+  margin-bottom: 0.6rem;
+  padding-left: 1.25rem;
+  color: var(--color-slate-200);
+}
+.helena-md ul {
+  list-style-type: disc;
+}
+.helena-md ol {
+  list-style-type: decimal;
+}
+.helena-md li {
+  margin-bottom: 0.2rem;
+  line-height: 1.55;
+}
+.helena-md blockquote {
+  border-left: 3px solid var(--color-indigo-400);
+  padding: 0.3rem 0.75rem;
+  margin: 0.5rem 0;
+  background-color: color-mix(in oklab, var(--color-slate-900) 70%, transparent);
+  color: var(--color-slate-300);
+  border-radius: 0 0.375rem 0.375rem 0;
+}
+.helena-md pre {
+  background-color: var(--color-slate-950);
+  border: 1px solid var(--color-slate-800);
+  border-radius: 0.5rem;
+  padding: 0.65rem 0.85rem;
+  overflow-x: auto;
+  margin: 0.6rem 0;
+  font-size: 0.78rem;
+  line-height: 1.55;
+  color: var(--color-slate-200);
+}
+.helena-md code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+.helena-md :not(pre) > code {
+  background-color: var(--color-slate-800);
+  border: 1px solid var(--color-slate-700);
+  border-radius: 0.25rem;
+  padding: 0.08rem 0.35rem;
+  font-size: 0.82em;
+  color: var(--color-indigo-300);
+}
+.helena-md hr {
+  border-color: var(--color-slate-800);
+  margin: 0.85rem 0;
+}
+.helena-md table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.6rem 0;
+  font-size: 0.82rem;
+}
+.helena-md th,
+.helena-md td {
+  border: 1px solid var(--color-slate-800);
+  padding: 0.35rem 0.6rem;
+  text-align: left;
+}
+.helena-md th {
+  background-color: var(--color-slate-900);
+  font-weight: 600;
+  color: var(--color-slate-100);
+}
+
+/* ============================================================================
+   Syntax Highlighting (highlight.js) — WCAG AA across Dark & Light Themes
+   ============================================================================ */
+.hljs-comment,
+.hljs-quote {
+  color: #8b98b8;
+  font-style: italic;
+}
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-subst,
+.hljs-operator {
+  color: #c4b5fd;
+  font-weight: 500;
+}
+.hljs-string,
+.hljs-doctag,
+.hljs-regexp,
+.hljs-addition {
+  color: #86efac;
+}
+.hljs-number,
+.hljs-literal,
+.hljs-symbol,
+.hljs-bullet,
+.hljs-attr,
+.hljs-attribute {
+  color: #fdba74;
+}
+.hljs-title,
+.hljs-title\.function_,
+.hljs-section,
+.hljs-name {
+  color: #7dd3fc;
+}
+.hljs-type,
+.hljs-title\.class_,
+.hljs-built_in,
+.hljs-class .hljs-title {
+  color: #fde047;
+}
+.hljs-meta,
+.hljs-meta .hljs-keyword,
+.hljs-template-tag,
+.hljs-template-variable,
+.hljs-deletion {
+  color: #fda4af;
+}
+.hljs-variable,
+.hljs-params,
+.hljs-property {
+  color: var(--color-slate-100);
+}
+.hljs-emphasis {
+  font-style: italic;
+}
+.hljs-strong {
+  font-weight: 700;
+}
+
+:root[data-theme-base="light"] .hljs-comment,
+:root[data-theme-base="light"] .hljs-quote {
+  color: #5c6f78;
+  font-style: italic;
+}
+:root[data-theme-base="light"] .hljs-keyword,
+:root[data-theme-base="light"] .hljs-selector-tag,
+:root[data-theme-base="light"] .hljs-subst,
+:root[data-theme-base="light"] .hljs-operator {
+  color: #6d28d9;
+  font-weight: 600;
+}
+:root[data-theme-base="light"] .hljs-string,
+:root[data-theme-base="light"] .hljs-doctag,
+:root[data-theme-base="light"] .hljs-regexp,
+:root[data-theme-base="light"] .hljs-addition {
+  color: #15803d;
+}
+:root[data-theme-base="light"] .hljs-number,
+:root[data-theme-base="light"] .hljs-literal,
+:root[data-theme-base="light"] .hljs-symbol,
+:root[data-theme-base="light"] .hljs-bullet,
+:root[data-theme-base="light"] .hljs-attr,
+:root[data-theme-base="light"] .hljs-attribute {
+  color: #b45309;
+}
+:root[data-theme-base="light"] .hljs-title,
+:root[data-theme-base="light"] .hljs-title\.function_,
+:root[data-theme-base="light"] .hljs-section,
+:root[data-theme-base="light"] .hljs-name {
+  color: #0369a1;
+}
+:root[data-theme-base="light"] .hljs-type,
+:root[data-theme-base="light"] .hljs-title\.class_,
+:root[data-theme-base="light"] .hljs-built_in,
+:root[data-theme-base="light"] .hljs-class .hljs-title {
+  color: #9a3412;
+}
+:root[data-theme-base="light"] .hljs-meta,
+:root[data-theme-base="light"] .hljs-meta .hljs-keyword,
+:root[data-theme-base="light"] .hljs-template-tag,
+:root[data-theme-base="light"] .hljs-template-variable,
+:root[data-theme-base="light"] .hljs-deletion {
+  color: #be123c;
+}
+:root[data-theme-base="light"] .hljs-variable,
+:root[data-theme-base="light"] .hljs-params,
+:root[data-theme-base="light"] .hljs-property {
+  color: var(--color-slate-100);
+}

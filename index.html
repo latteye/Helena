@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Helena</title>
+    <script>
+      (function () {
+        try {
+          var raw = localStorage.getItem("helena.startupPrefs");
+          if (raw) {
+            var prefs = JSON.parse(raw);
+            if (prefs && prefs.canvas) {
+              document.documentElement.style.backgroundColor = prefs.canvas;
+              document.documentElement.style.setProperty("--color-slate-950", prefs.canvas);
+            }
+            if (prefs && prefs.themeId) {
+              document.documentElement.dataset.theme = prefs.themeId;
+            }
+            if (prefs && (prefs.base === "light" || prefs.base === "dark")) {
+              document.documentElement.dataset.themeBase = prefs.base;
+              document.documentElement.style.colorScheme = prefs.base;
+            }
+          }
+        } catch (_) {}
+      })();
+    </script>
+  </head>
+  <body class="bg-slate-950 text-slate-100 antialiased selection:bg-indigo-500/30 selection:text-indigo-200">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

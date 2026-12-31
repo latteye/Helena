@@ -19,7 +19,7 @@ impl AgentHub {
             proc_ref.call("session/list", json!({ "cwd": cwd }), Duration::from_secs(10))?
         } else {
             let store = self.open_store()?;
-            let project = store.get_project(project_id)?;
+            let project = store.get_project(super::base_project_id(project_id))?;
             let cwd_raw = project
                 .workspace_path
                 .clone()
@@ -56,10 +56,11 @@ impl AgentHub {
         let mut cwd_to_project: HashMap<String, (String, String)> = HashMap::new();
         let mut filter_cwd: Option<String> = None;
 
+        let target_base = project_id.map(super::base_project_id);
         for p in &projects {
             if let Some(ws) = p.workspace_path.as_deref().filter(|s| !s.trim().is_empty()) {
                 let norm = normalize_search_path(ws);
-                if project_id == Some(p.id.as_str()) {
+                if target_base == Some(p.id.as_str()) {
                     filter_cwd = Some(norm.clone());
                 }
                 cwd_to_project.insert(norm, (p.id.clone(), p.name.clone()));

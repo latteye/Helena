@@ -142,6 +142,17 @@ pub struct ProjectRepoBinding {
     pub instructions_only: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CopilotAccountRef {
+    pub login: String,
+    #[serde(default = "default_copilot_host")]
+    pub host: String,
+}
+
+fn default_copilot_host() -> String {
+    "https://github.com".to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectProfile {
     pub id: String,
@@ -164,6 +175,8 @@ pub struct ProjectProfile {
     pub repos: Vec<ProjectRepoBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_mode: Option<SyncMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copilot_account: Option<CopilotAccountRef>,
 }
 
 fn default_clients() -> Vec<AgentClient> {

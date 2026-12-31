@@ -9,10 +9,12 @@ import {
   Search,
   Sparkles,
   Terminal,
+  User,
 } from "lucide-react";
 import type { I18nDict } from "../i18n";
 import { DEVELOPER_THEMES } from "../themes";
-import type { LibrarySnapshot } from "../types";
+import type { CopilotAccountsState, LibrarySnapshot } from "../types";
+import { accountRefKey, formatAccountHostBadge } from "./CopilotAccountSwitcher";
 
 export interface CommandPaletteItem {
   id: string;
@@ -42,6 +44,8 @@ interface Props {
   onOpenImportMcps: () => void;
   onOpenImportInstructions: () => void;
   onSelectTheme: (themeId: string) => void;
+  copilotAccounts?: CopilotAccountsState | null;
+  onSwitchCopilotAccount?: (login: string, host: string) => void;
 }
 
 export function CommandPalette({
@@ -61,6 +65,8 @@ export function CommandPalette({
   onOpenImportMcps,
   onOpenImportInstructions,
   onSelectTheme,
+  copilotAccounts,
+  onSwitchCopilotAccount,
 }: Props) {
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
@@ -192,6 +198,21 @@ export function CommandPalette({
       });
     }
 
+    if (copilotAccounts && onSwitchCopilotAccount) {
+      for (const acc of copilotAccounts.accounts) {
+        const hostBadge = formatAccountHostBadge(acc.host);
+        items.push({
+          id: `copilot-account:${accountRefKey(acc)}`,
+          group: t.cmdGroupCopilotAccounts,
+          title: `@${acc.login}`,
+          subtitle: hostBadge ?? "github.com",
+          badge: acc.is_active ? t.copilotAccountActiveBadge : undefined,
+          icon: User,
+          onSelect: () => onSwitchCopilotAccount(acc.login, acc.host),
+        });
+      }
+    }
+
     for (const theme of DEVELOPER_THEMES) {
       items.push({
         id: `theme:${theme.id}`,
@@ -209,16 +230,20 @@ export function CommandPalette({
   }, [
     snapshot,
     currentThemeId,
+    copilotAccounts,
     t,
     onOpenWorkspace,
     onOpenProject,
     onOpenSkill,
+    onOpenMcp,
     onOpenInstruction,
     onOpenRepos,
     onOpenAdoptWorkspace,
     onOpenImportSkills,
+    onOpenImportMcps,
     onOpenImportInstructions,
     onSelectTheme,
+    onSwitchCopilotAccount,
   ]);
 
   const filtered = useMemo(() => {

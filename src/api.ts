@@ -15,7 +15,10 @@ import type {
   PrReviewDiscussion,
   PrReviewSubmitEvent,
   PrReviewThreadResolvedResult,
+  CopilotAccountRef,
+  CopilotAccountSwitchResult,
   CopilotAccountUsage,
+  CopilotAccountsState,
   EditorInfo,
   CopilotBinaryStatus,
   DiffMode,
@@ -54,6 +57,10 @@ import type {
   SkillScanResult,
   SyncApplyResult,
   SyncPlan,
+  TerminalDetectionResult,
+  TerminalExitEvent,
+  TerminalOutputEvent,
+  TerminalSessionInfo,
   WorkspaceAdoptReport,
   WorkspaceAdoptRequest,
   WorkspaceScanResult,
@@ -346,6 +353,8 @@ export const api = {
     }),
   agentStopSession: (projectId: string) =>
     invoke<AgentSessionSnapshot>("agent_stop_session", { projectId }),
+  agentCloseTabSession: (projectId: string) =>
+    invoke<void>("agent_close_tab_session", { projectId }),
   agentSendPrompt: (
     projectId: string,
     text: string,
@@ -382,8 +391,26 @@ export const api = {
     }),
   agentGetConfigOptions: (projectId: string) =>
     invoke<SessionConfigOption[]>("agent_get_config_options", { projectId }),
-  agentGetAccountUsage: () =>
-    invoke<CopilotAccountUsage>("agent_get_account_usage"),
+  agentGetAccountUsage: (projectId?: string | null) =>
+    invoke<CopilotAccountUsage>("agent_get_account_usage", {
+      projectId: projectId ?? null,
+    }),
+  getCopilotAccounts: () =>
+    invoke<CopilotAccountsState>("get_copilot_accounts"),
+  switchCopilotAccount: (login: string, host: string) =>
+    invoke<CopilotAccountSwitchResult>("switch_copilot_account", {
+      login,
+      host,
+    }),
+  setProjectCopilotAccount: (
+    projectId: string,
+    account: CopilotAccountRef | null,
+  ) =>
+    invoke<CopilotAccountSwitchResult>("set_project_copilot_account", {
+      projectId,
+      account,
+    }),
+  openCopilotLoginTerminal: () => invoke<void>("open_copilot_login_terminal"),
   agentRunSlashCommand: (projectId: string, command: string) =>
     invoke<string>("agent_run_slash_command", { projectId, command }),
   agentListRemoteSessions: (projectId: string) =>
@@ -404,6 +431,45 @@ export const api = {
     invoke<void>("open_in_file_manager", { path }),
   openInTerminal: (path: string) =>
     invoke<void>("open_in_terminal", { path }),
+  detectInstalledTerminals: () =>
+    invoke<TerminalDetectionResult>("detect_installed_terminals"),
+  terminalSpawn: (
+    projectId: string,
+    cwd: string,
+    cols: number,
+    rows: number,
+  ) =>
+    invoke<TerminalSessionInfo>("terminal_spawn", {
+      projectId,
+      cwd,
+      cols,
+      rows,
+    }),
+  terminalWrite: (id: string, dataB64: string) =>
+    invoke<void>("terminal_write", { id, dataB64 }),
+  terminalResize: (id: string, cols: number, rows: number) =>
+    invoke<void>("terminal_resize", { id, cols, rows }),
+  terminalClose: (id: string) => invoke<void>("terminal_close", { id }),
+  terminalCloseScope: (projectId: string) =>
+    invoke<number>("terminal_close_scope", { projectId }),
+  terminalList: (projectId?: string | null) =>
+    invoke<TerminalSessionInfo[]>("terminal_list", {
+      projectId: projectId ?? null,
+    }),
+  terminalGetScrollback: (id: string) =>
+    invoke<string>("terminal_get_scrollback", { id }),
+  onTerminalOutput: (
+    handler: (payload: TerminalOutputEvent) => void,
+  ): Promise<UnlistenFn> =>
+    listen<TerminalOutputEvent>("terminal-output", (event) => {
+      handler(event.payload);
+    }),
+  onTerminalExit: (
+    handler: (payload: TerminalExitEvent) => void,
+  ): Promise<UnlistenFn> =>
+    listen<TerminalExitEvent>("terminal-exit", (event) => {
+      handler(event.payload);
+    }),
   detectInstalledEditors: () =>
     invoke<EditorInfo[]>("detect_installed_editors"),
   openInEditor: (editorId: string, path: string, line?: number | null) =>
@@ -450,6 +516,12 @@ export const api = {
     }),
   onAgentEvent: (handler: (payload: AgentEventPayload) => void): Promise<UnlistenFn> =>
     listen<AgentEventPayload>("helena://agent-event", (event) => {
+      handler(event.payload);
+    }),
+  onWorkspaceShortcut: (
+    handler: (action: "new-tab" | "close-tab") => void,
+  ): Promise<UnlistenFn> =>
+    listen<"new-tab" | "close-tab">("helena://workspace-shortcut", (event) => {
       handler(event.payload);
     }),
 };

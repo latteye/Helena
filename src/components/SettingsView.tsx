@@ -11,10 +11,12 @@ import {
   Loader2,
   Moon,
   Palette,
+  Plus,
   RefreshCw,
   Save,
   Sun,
   Terminal,
+  User,
   Volume2,
 } from "lucide-react";
 import type { DirtyGuardRegistration } from "../App";
@@ -27,11 +29,17 @@ import {
 } from "../themes";
 import type {
   AppSettings,
+  CopilotAccountsState,
   GhCliStatus,
   LanguageSetting,
   LibrarySnapshot,
   SyncMode,
+  TerminalDetectionResult,
 } from "../types";
+import {
+  accountRefKey,
+  formatAccountHostBadge,
+} from "./CopilotAccountSwitcher";
 import { playNotificationChime } from "../utils/sound";
 
 interface Props {
@@ -41,6 +49,11 @@ interface Props {
   onSettingsChanged: (next: AppSettings) => Promise<void>;
   onNotify: (msg: string, isError?: boolean) => void;
   onRegisterDirtyGuard?: (guard: DirtyGuardRegistration | null) => void;
+  copilotAccounts?: CopilotAccountsState | null;
+  copilotAccountSwitching?: boolean;
+  onSwitchGlobalAccount?: (login: string, host: string) => Promise<void>;
+  onRefreshCopilotAccounts?: () => Promise<void>;
+  onOpenCopilotLogin?: () => Promise<void>;
 }
 
 export function SettingsView({
@@ -50,6 +63,11 @@ export function SettingsView({
   onSettingsChanged,
   onNotify,
   onRegisterDirtyGuard,
+  copilotAccounts = null,
+  copilotAccountSwitching = false,
+  onSwitchGlobalAccount,
+  onRefreshCopilotAccounts,
+  onOpenCopilotLogin,
 }: Props) {
   const [libraryPath, setLibraryPath] = useState(settings.library_path);
   const [language, setLanguage] = useState<LanguageSetting>(settings.language);
@@ -68,6 +86,11 @@ export function SettingsView({
   );
   const [githubPrReviewPollMinutes, setGithubPrReviewPollMinutes] =
     useState<number>(settings.github_pr_review_poll_minutes ?? 10);
+  const [externalTerminal, setExternalTerminal] = useState<string>(
+    settings.external_terminal || "system",
+  );
+  const [terminalInfo, setTerminalInfo] =
+    useState<TerminalDetectionResult | null>(null);
   const [ghStatus, setGhStatus] = useState<GhCliStatus | null>(null);
   const [probingGh, setProbingGh] = useState<boolean>(false);
   const [themeFilter, setThemeFilter] = useState<"all" | ThemeBase>("all");
@@ -93,6 +116,10 @@ export function SettingsView({
 
   useEffect(() => {
     void probeGh();
+    void api
+      .detectInstalledTerminals()
+      .then((res) => setTerminalInfo(res))
+      .catch(() => {});
   }, [probeGh]);
 
   useEffect(() => {
@@ -104,6 +131,7 @@ export function SettingsView({
     setAutoKeepAwake(settings.auto_keep_awake ?? false);
     setGithubPrStatus(settings.github_pr_status ?? true);
     setGithubPrReviewPollMinutes(settings.github_pr_review_poll_minutes ?? 10);
+    setExternalTerminal(settings.external_terminal || "system");
   }, [
     settings.library_path,
     settings.language,
@@ -113,6 +141,7 @@ export function SettingsView({
     settings.auto_keep_awake,
     settings.github_pr_status,
     settings.github_pr_review_poll_minutes,
+    settings.external_terminal,
   ]);
 
   useEffect(() => {
@@ -163,6 +192,7 @@ export function SettingsView({
         auto_keep_awake: autoKeepAwake,
         github_pr_status: githubPrStatus,
         github_pr_review_poll_minutes: clampedPollMinutes,
+        external_terminal: externalTerminal || "system",
       };
       await api.updateAppSettings(nextSettings);
       if (!libraryChanged) {
@@ -194,6 +224,7 @@ export function SettingsView({
     githubPrStatus !== (settings.github_pr_status ?? true) ||
     githubPrReviewPollMinutes !==
       (settings.github_pr_review_poll_minutes ?? 10) ||
+    externalTerminal !== (settings.external_terminal || "system") ||
     defaultSyncMode !== snapshot.config.default_sync_mode;
 
   const dirtyHandlersRef = useRef<DirtyGuardRegistration>({
@@ -501,6 +532,182 @@ export function SettingsView({
                 </div>
               </div>
             </label>
+          </div>
+
+          {/* External Terminal (OS-aware) */}
+          <div className="pt-4 border-t border-slate-800 space-y-3">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-100 flex items-center gap-2">
+                  <Terminal className="w-4 h-4 text-emerald-400" />
+                  {t.externalTerminalTitle}
+                  {terminalInfo && (
+                    <span className="rounded-full border border-slate-700 bg-slate-800 px-2 py-0.5 text-[10px] font-mono font-normal text-slate-300">
+                      {terminalInfo.os === "macos"
+                        ? t.externalTerminalOsBadgeMacos
+                        : terminalInfo.os === "windows"
+                          ? t.externalTerminalOsBadgeWindows
+                          : t.externalTerminalOsBadgeLinux}
+                    </span>
+                  )}
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  {t.externalTerminalSubtitle}
+                </p>
+              </div>
+            </div>
+
+            <div className="rounded-lg border border-slate-800 bg-slate-950/50 p-3 flex flex-wrap items-center justify-between gap-3">
+              <label
+                htmlFor="helena-external-terminal"
+                className="text-xs font-medium text-slate-200"
+              >
+                {t.externalTerminalLabel}
+              </label>
+              <select
+                id="helena-external-terminal"
+                value={externalTerminal}
+                onChange={(e) => setExternalTerminal(e.target.value)}
+                className="rounded-md bg-slate-950 border border-slate-700 px-3 py-1.5 text-xs text-slate-100 min-w-[220px]"
+              >
+                {terminalInfo ? (
+                  terminalInfo.options.map((opt) => (
+                    <option
+                      key={opt.id}
+                      value={opt.id}
+                      disabled={!opt.available && opt.id !== externalTerminal}
+                    >
+                      {opt.is_default
+                        ? `${t.externalTerminalSystemDefault} (${opt.name})`
+                        : opt.name}
+                      {!opt.available
+                        ? ` — ${t.externalTerminalNotInstalled}`
+                        : ""}
+                    </option>
+                  ))
+                ) : (
+                  <option value="system">
+                    {t.externalTerminalSystemDefault}
+                  </option>
+                )}
+              </select>
+            </div>
+          </div>
+
+          {/* GitHub Copilot Accounts (User Switch) */}
+          <div className="pt-4 border-t border-slate-800 space-y-3">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-100 flex items-center gap-2">
+                  <User className="w-4 h-4 text-indigo-400" />
+                  {t.copilotAccountsTitle}
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  {t.copilotAccountsSubtitle}
+                </p>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {onRefreshCopilotAccounts && (
+                  <button
+                    type="button"
+                    onClick={() => void onRefreshCopilotAccounts()}
+                    disabled={copilotAccountSwitching}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-800 hover:bg-slate-700 disabled:opacity-60 px-2.5 py-1.5 text-xs text-slate-200 cursor-pointer"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 ${copilotAccountSwitching ? "animate-spin" : ""}`}
+                    />
+                    {t.ctrlRefresh}
+                  </button>
+                )}
+                {onOpenCopilotLogin && (
+                  <button
+                    type="button"
+                    onClick={() => void onOpenCopilotLogin()}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-indigo-500/40 bg-indigo-500/15 hover:bg-indigo-500/25 px-2.5 py-1.5 text-xs text-indigo-200 cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    {t.copilotAccountAddBtn}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {copilotAccounts?.env_override_var && (
+              <div className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-950/35 px-3 py-2 text-xs text-amber-200">
+                <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                <span>
+                  {t.copilotAccountEnvOverride.replace(
+                    "{var}",
+                    copilotAccounts.env_override_var,
+                  )}
+                </span>
+              </div>
+            )}
+
+            <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3 space-y-2">
+              {!copilotAccounts || copilotAccounts.accounts.length === 0 ? (
+                <div className="text-xs text-slate-400 space-y-1">
+                  <p>{t.copilotAccountNoAccounts}</p>
+                  <p className="text-[11px] text-slate-500">
+                    {t.copilotAccountAddHint}
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-1.5">
+                  {copilotAccounts.accounts.map((acc) => {
+                    const hostBadge = formatAccountHostBadge(acc.host);
+                    return (
+                      <div
+                        key={accountRefKey(acc)}
+                        className={`flex items-center justify-between gap-3 rounded-lg border px-3 py-2 ${
+                          acc.is_active
+                            ? "border-emerald-500/35 bg-emerald-950/20"
+                            : "border-slate-800 bg-slate-900/50"
+                        }`}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2">
+                            <span className="font-mono text-xs font-medium text-slate-100 truncate">
+                              @{acc.login}
+                            </span>
+                            {acc.is_active && (
+                              <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/35 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
+                                <CheckCircle2 className="w-3 h-3" />
+                                {t.copilotAccountActiveBadge}
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-slate-400 font-mono truncate mt-0.5">
+                            {hostBadge ?? "github.com"}
+                          </div>
+                        </div>
+                        {!acc.is_active && onSwitchGlobalAccount && (
+                          <button
+                            type="button"
+                            disabled={copilotAccountSwitching}
+                            onClick={() =>
+                              void onSwitchGlobalAccount(acc.login, acc.host)
+                            }
+                            className="shrink-0 inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 px-2.5 py-1 text-xs text-slate-200 cursor-pointer"
+                          >
+                            {copilotAccountSwitching ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : null}
+                            {t.copilotAccountSwitchBtn}
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                  {copilotAccounts.config_path && (
+                    <p className="text-[10px] font-mono text-slate-500 pt-1 truncate">
+                      {copilotAccounts.config_path}
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
 
           {/* GitHub CLI (`gh`) & PR Status Integration */}

@@ -91,6 +91,7 @@ interface Props {
   t: I18nStrings;
   onAskAgent?: (promptText: string) => void;
   onSendDiffToPeer?: (diffPayload: string) => void;
+  onOpenEmbeddedTerminal?: (path: string) => void;
   compact?: boolean;
   refreshSignal?: number;
   prStatusEnabled?: boolean;
@@ -102,6 +103,7 @@ export const CodeReviewPanel: React.FC<Props> = ({
   t,
   onAskAgent,
   onSendDiffToPeer,
+  onOpenEmbeddedTerminal,
   compact = false,
   refreshSignal = 0,
   prStatusEnabled = true,
@@ -2006,6 +2008,7 @@ export const CodeReviewPanel: React.FC<Props> = ({
                         line={targetLine}
                         t={t}
                         compact
+                        onOpenEmbeddedTerminal={onOpenEmbeddedTerminal}
                         onError={(e) => setError(e)}
                       />
                     )}

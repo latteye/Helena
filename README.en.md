@@ -2,7 +2,7 @@
 
 [中文](./README.md) | **English**
 
-> **Status: `v0.2.0`** — Cross-platform (**macOS, Windows, Linux**) desktop workspace for project-centric AI coding agents.
+> **Status: `v0.3.0`** — Cross-platform (**macOS, Windows, Linux**) desktop workspace for project-centric AI coding agents. See [`CHANGELOG.md`](./CHANGELOG.md) for full release notes.
 
 ---
 
@@ -64,19 +64,25 @@ So I built Helena — a GUI workspace designed strictly around **projects**, bri
 ### 2. Live Agent Workspace (GitHub Copilot CLI via ACP)
 > Helena currently focuses on deep integration with **GitHub Copilot CLI via ACP**; additional agents may be considered later if needed.
 
+- **Multi-Tab Workspace per Project**
+  - Run multiple independent tabs inside the same project for concurrent tasks — each tab has its own isolated **ACP Agent session**, independent **Code Review** pane, and independent **Embedded Terminal** scope without losing state when switching tabs.
+  - Right-click context menu or double-click inline rename; keyboard shortcuts **`Cmd/Ctrl+T`** to create a new tab and **`Cmd/Ctrl+W`** to close the active tab with a **mandatory confirmation dialog** (`Cmd+Shift+W` closes the window on macOS).
 - **Streaming Rich Output**
   - Real-time Markdown rendering, syntax-highlighted code blocks, and **Mermaid** diagrams.
   - **Sandboxed embedded HTML artifact previews** (with fullscreen modal) directly inside the message stream.
-- **Composer & Live Controls**
-  - `/slash` command & skill autocomplete, `@file` workspace mentions, screenshot and file attachments.
-  - Live **Model** and **Thinking / Reasoning Effort** switcher plus a built-in Copilot account **Usage / Quota** panel.
-  - Follow-up prompt queue while the agent is running, free text selection, and one-click full-message copy.
+- **Composer, Quick Switcher & Multi-Account Support**
+  - `/slash` command & skill autocomplete, `@file` workspace mentions, screenshot/file attachments, and CJK IME-safe Enter handling.
+  - Always-visible **Model** and **Thinking Effort** indicators in the composer footer with one-click switching, built-in Copilot **Usage / Quota** panel, and **Multi-Account Switching** (global default, per-project override, and inline workspace switching).
+  - Uncapped long-running ACP prompt turns, follow-up prompt queue while running, free text selection, and one-click full-message copy.
+- **Embedded PTY Terminal & OS-Aware External Terminal Settings**
+  - Built-in interactive PTY terminal (`portable-pty` + `xterm.js`) with adaptive layout: takes the right half in Chat-only mode, or docks beneath Code Review in Split/Review mode with resizable dividers.
+  - OS-aware external terminal picker in Settings (macOS: System Default / Kitty / iTerm2, structured for Windows and Linux presets).
 - **Session History, Resilient Resume & Search**
   - Instant cached history preview and resilient streaming `session/load` resume tuned for long sessions.
   - In-session search (`Cmd/Ctrl+F`) and **cross-project session history search**.
 - **Cross-Project Peer Collaboration & Attention Inbox**
   - Explicit per-project privacy controls (`allow_observe` / `allow_message`).
-  - Automatic local **Peer Bridge MCP** server so running Copilot agents can inspect peer status, inject context, or delegate tasks across projects, with important requests surfaced in the **Attention Inbox**.
+  - Automatic local **Peer Bridge MCP** server so running Copilot agents can inspect peer status, inject context, or delegate tasks across projects, with important requests surfaced in the **Attention Inbox** and deep-linking directly to the target project tab.
 
 ### 3. Built-in Git Code Review
 - **Worktree Diff Viewer**: Inspect working tree, staged, or branch diffs against `main`/`master` per repository in **Unified** or side-by-side **Split** view, with expandable hidden context lines.
@@ -95,8 +101,8 @@ So I built Helena — a GUI workspace designed strictly around **projects**, bri
 
 Helena is built with **Tauri v2** (Rust core + native system WebView):
 
-- `crates/helena-core` — pure Rust library owning the library store, `ai-config` importer, cross-platform sync engine, Git worktree & diff engine, and modular ACP runtime (`acp/{mod,types,process,protocol,history,quota,peer_bridge}.rs`).
-- `src-tauri` — thin Tauri v2 desktop bridge exposing typed IPC commands and native dialogs.
+- `crates/helena-core` — pure Rust library owning the library store, `ai-config` importer, cross-platform sync engine, Git worktree & diff engine, and modular ACP runtime (`acp/{mod,types,process,protocol,history,quota,accounts,peer_bridge}.rs`).
+- `src-tauri` — thin Tauri v2 desktop bridge exposing typed IPC commands, embedded PTY terminal manager (`terminal.rs`), native menu shortcuts, and system dialogs.
 - `src` — React 19 + TypeScript + Tailwind CSS v4 + Vite desktop UI.
 
 ---

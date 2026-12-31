@@ -36,6 +36,7 @@ interface OpenInMenuProps {
   line?: number | null;
   compact?: boolean;
   align?: "left" | "right";
+  onOpenEmbeddedTerminal?: (path: string) => void;
   onError?: (err: string) => void;
   onCopied?: (text: string) => void;
 }
@@ -46,6 +47,7 @@ export function OpenInMenu({
   line,
   compact = false,
   align = "right",
+  onOpenEmbeddedTerminal,
   onError,
   onCopied,
 }: OpenInMenuProps) {
@@ -153,14 +155,38 @@ export function OpenInMenu({
             </>
           )}
 
-          <button
-            type="button"
-            onClick={() => void handleOpen("terminal")}
-            className="w-full px-2.5 py-1.5 text-left flex items-center gap-2 text-slate-200 hover:bg-slate-800 transition cursor-pointer"
-          >
-            <Terminal className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-            <span>{t.openInTerminal}</span>
-          </button>
+          {onOpenEmbeddedTerminal ? (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  setOpen(false);
+                  onOpenEmbeddedTerminal(path);
+                }}
+                className="w-full px-2.5 py-1.5 text-left flex items-center gap-2 text-slate-200 hover:bg-emerald-600/15 hover:text-emerald-200 transition cursor-pointer"
+              >
+                <Terminal className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                <span>{t.openInEmbeddedTerminal}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleOpen("terminal")}
+                className="w-full px-2.5 py-1.5 text-left flex items-center gap-2 text-slate-300 hover:bg-slate-800 transition cursor-pointer"
+              >
+                <ExternalLink className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                <span>{t.openInExternalTerminal}</span>
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              onClick={() => void handleOpen("terminal")}
+              className="w-full px-2.5 py-1.5 text-left flex items-center gap-2 text-slate-200 hover:bg-slate-800 transition cursor-pointer"
+            >
+              <Terminal className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+              <span>{t.openInTerminal}</span>
+            </button>
+          )}
 
           <button
             type="button"
